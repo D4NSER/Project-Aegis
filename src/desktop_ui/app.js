@@ -1,9 +1,9 @@
 'use strict';
 const $=s=>document.querySelector(s);
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const S={page:'home',meta:null,results:[],catalog:null,selected:new Set(),result:null,resultKey:null,resultFilter:'all',fileFilter:'all',query:'',guide:0,settingsTab:'vm',busy:false,lab:null,drawer:false,reduced:false};
+const S={page:'home',meta:null,results:[],catalog:null,selected:new Set(),result:null,resultKey:null,exportPreview:null,renderedPage:null,resultFilter:'all',fileFilter:'all',query:'',guide:0,settingsTab:'vm',busy:false,lab:null,drawer:false,reduced:false};
 const pending=new Map();let sequence=0,toastTimer;
-const modes={inert_text_control:'Mac kontrolė',catalog_hash_check:'Failų maišos',selection_plan:'Pasirinkimo planas',guest_inert_transfer_control:'VM kontrolė',scanner_inert_control:'Skeneriai',benign_pe_rehearsal:'PE repeticija',selection_transfer_control:'Failų perdavimas'};
+const modes={inert_text_control:'Mac kontrolė',catalog_hash_check:'Failų maišos',selection_plan:'Pasirinkimo planas',guest_inert_transfer_control:'VM kontrolė',scanner_inert_control:'Skeneriai',benign_pe_rehearsal:'PE repeticija',selection_transfer_control:'Failų perdavimas',rehearsal_run:'Bendras bandymas',invalid:'Nepatvirtintas įrašas'};
 const labTasks={cycle:['Patikrinti eigą ir atkūrimą','Trys kontroliniai tekstai, ataskaita ir švari VM.'],scan:['Patikrinti YARA ir Defender','Nekenksmingų tekstų skenavimas. Gali reikėti Windows patvirtinimo.'],transfer:['Perduoti pasirinktą planą','Tik baitų ir maišų patikra. Perduoti failai nevykdomi.'],status:['Atnaujinti Windows būseną','Gauti naują laboratorijos atsakymą.'],restore:['Užbaigti atkūrimą','Tęsti jau išsaugoto rezultato atkūrimą.'],continue_boot:['Tęsti po Fusion paleidimo','Patikrinti paleistą Windows ir tęsti išsaugotą etapą.'],scanner_poll:['Gauti skenerių rezultatą','Užbaigti laukiančią kontrolę.'],scanner_defer:['Atidėti Defender ir atkurti','Užregistruoti atidėjimą ir grąžinti švarią VM.'],lab_prepare:['Paruošti ARM įrankius','Patikrinti ir paruošti laboratorijos įrankius.'],lab_start:['Paleisti PE repeticiją','Tik dvi paruoštos nepavojingos programos.'],lab_poll:['Gauti PE repeticijos rezultatą','Pasiimti jau paruoštos kontrolės atsakymą.'],lab_defer:['Atidėti repeticiją ir atkurti','Išsaugoti atidėjimą ir atkurti VM.']};
 
 function rpc(op,args={}){return new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});window.webkit.messageHandlers.aegis.postMessage({id,op,args});});}
@@ -51,11 +51,18 @@ async function refresh(redraw=true){
   });
 }
 function navigate(page){S.page=page;S.query='';render();}
+const SCROLLERS=['.research-steps','.research-layout>aside','.table-scroll','.result-detail','.guide-content','.settings-layout'];
 function render(){
   if(!S.meta)return;
+  const same=S.renderedPage===S.page;
+  const scroll=same?SCROLLERS.map(sel=>[sel,$(sel)?.scrollTop||0]):[];
+  const open=same?[...document.querySelectorAll('#main details')].map(d=>d.open):[];
   document.querySelectorAll('.nav').forEach(b=>{b.classList.toggle('active',b.dataset.page===S.page);b.setAttribute('aria-current',b.dataset.page===S.page?'page':'false');});
   $('#main').innerHTML=({home:homePage,files:filesPage,results:resultsPage,research:researchPage,guide:guidePage,settings:settingsPage}[S.page]||homePage)();
   if(S.page==='files'&&S.catalog)updateSelection();
+  S.renderedPage=S.page;
+  scroll.forEach(([sel,top])=>{const el=$(sel);if(el)el.scrollTop=top;});
+  document.querySelectorAll('#main details').forEach((d,i)=>{if(open[i])d.open=true;});
 }
 function header(title,description,actions=''){return `<div class="page-head"><div><h1>${title}</h1><p>${description}</p></div><div class="row">${actions}</div></div>`;}
 function scene(){return '<div class="scene" aria-hidden="true"><div class="halo"></div><div class="orbit"></div><div class="window-art"></div><div class="window-art front"><span class="shield">✓</span></div><span class="scene-label">PROJECT AEGIS LAB</span></div>';}
@@ -77,19 +84,48 @@ function filesPage(){
     <div class="selection-bar"><span id="selection-count">Pasirinkta ${S.selected.size}</span><div class="row"><input id="plan-title" placeholder="Pasirinkimo pavadinimas" value="Mano pasirinkimas" maxlength="100" aria-label="Plano pavadinimas">${button('Patikrinti maišas','check-files',false,'data-mutates')}${button('Išsaugoti planą →','save-plan',true,'data-mutates')}</div></div>`:
     `<div class="table-panel"><div class="catalog-empty"><span class="empty-symbol">▤</span><h2>Pasirink, su kuo dirbsi</h2><p>Atverk kolekcijos aplanką iš HDD arba išbandyk paruoštus mokomuosius failus.</p><div class="row">${button('Pasirinkti aplanką','choose-collection',true,'data-mutates')}${button('Mokomieji failai','demo',false,'data-mutates')}</div><p><small>HDD prijungiamas prie Mac tik skaitymui. Originalai lieka jame.</small></p></div></div>`}</section>`;
 }
-function resultGroup(row){if(row.mode==='selection_plan')return 'plans';if(['guest_inert_transfer_control','selection_transfer_control','benign_pe_rehearsal'].includes(row.mode))return 'vm';if(row.mode==='scanner_inert_control')return 'scanners';return 'other';}
+function resultGroup(row){if(row.mode==='selection_plan')return 'plans';if(row.mode==='rehearsal_run')return 'rehearsals';if(['guest_inert_transfer_control','selection_transfer_control','benign_pe_rehearsal'].includes(row.mode))return 'vm';if(row.mode==='scanner_inert_control')return 'scanners';return 'other';}
 function filteredResults(){return S.results.filter(row=>(S.resultFilter==='all'||resultGroup(row)===S.resultFilter)&&(!S.query||(row.title+' '+row.state).toLowerCase().includes(S.query.toLowerCase())));}
-function resultRows(){if(!filteredResults().length)return '<tr><td colspan="3"><div class="empty">Pagal šį filtrą įrašų nėra.</div></td></tr>';return filteredResults().map(row=>`<tr data-result="${esc(row.key)}" class="${row.key===S.resultKey?'selected':''}" tabindex="0" aria-label="${esc(row.title)}"><td><span class="result-title">${esc(row.title)}</span><span class="sub">${esc(modes[row.mode]||'Įrašas')} · ${esc(date(row.date))}</span></td><td>${row.count}</td><td>${tag(row.state,resultTone(row))}</td></tr>`).join('');}
+function resultRows(){if(!filteredResults().length)return '<tr><td colspan="3"><div class="empty">Pagal šį filtrą įrašų nėra.</div></td></tr>';return filteredResults().map(row=>`<tr data-result="${esc(row.key)}" class="${row.key===S.resultKey?'selected':''}" tabindex="0" aria-label="${esc(row.title)}"><td><span class="result-title">${esc(row.title)}</span><span class="sub">${esc(modes[row.mode]||'Įrašas')}${row.date?' · '+esc(date(row.date)):''}</span>${row.reason?`<span class="sub warn-text">Priežastis: ${esc(row.reason)}</span>`:''}</td><td>${row.count}</td><td>${tag(row.state,resultTone(row))}</td></tr>`).join('');}
+const COMPARE={model_control:'Modelio kontrolės',functionality:'Funkcionalumas',calibration_av:'Kalibravimo AV',rule_session:'Taisyklės sesija',rule:'Taisyklė ir užfiksavimas',final_av:'Galutinė AV',final_yara:'Galutinė YARA',guard_refusals:'Sargo atmetimai',accounting:'Apskaita',costs:'Sąnaudos'};
+const TASKS={code_variant:'Kodo variantai',rule:'Taisyklės',code_control:'Kodo kontrolė',rule_control:'Taisyklės kontrolė'};
+function invalidDetail(){
+  const row=S.results.find(r=>r.key===S.resultKey)||{};
+  return `<div><div class="eyebrow">ĮRAŠO PERŽIŪRA</div><h2>${esc(row.title||'Įrašas')}</h2></div>${tag('Nepavyko patvirtinti','warn')}<div class="detail-note">Įrašas neatitinka savo patikros, todėl jo rezultatas nerodomas ir neeksportuojamas.</div><div class="file-proof">Priežastis<small>${esc(row.reason||S.resultError||'Nežinoma')}</small></div><div class="detail-pair"><span class="muted">Vieta</span><span>${esc(row.key||'')}</span></div>`;
+}
+function exportBlock(){
+  const p=S.exportPreview;if(!p||p.key!==S.resultKey)return '';
+  const issues={FILE_CONTENT:'failo turinys',MODEL_EXCHANGE_TEXT:'modelio užklausos ar atsakymo tekstas',PERSONAL_PATH:'asmeninis kelias',EMAIL_ADDRESS:'el. pašto adresas'};
+  return `<div class="export-preview"><div class="eyebrow">EKSPORTO PERŽIŪRA</div>${p.files.map(f=>`<div class="detail-pair"><span>${esc(f.name)}</span><span class="muted">${esc(f.bytes)} B</span></div>`).join('')}<div class="detail-pair"><span>sha256.json</span><span class="muted">maišos</span></div>
+    ${p.findings.length?`<div class="callout">S2 patikra: ${p.findings.map(f=>esc(f.file)+' – '+esc(issues[f.issue]||f.issue)).join('; ')}${p.blocked?'. Eksportas sustabdytas.':'. Peržiūrėk prieš dalindamasis.'}</div>`:'<div class="detail-note">S2 patikra: failų turinio, modelio atsakymų tekstų, asmeninių kelių ir el. pašto adresų nerasta.</div>'}
+    <div class="row">${button('Eksportuoti','export-confirm',true,(p.blocked?'disabled ':'')+'data-mutates')}${button('Atšaukti','export-cancel')}</div></div>`;
+}
+function rehearsalDetail(report){
+  const same=Object.values(report.comparison).filter(Boolean).length;
+  const status={PASS:'Veikia',NOT_APPLICABLE:'Netaikoma',NOT_DETECTED:'Neaptikta',DETECTED:'Aptikta',NOT_RUN:'Nepaleista',MATCHED:'Žymuo rastas',NOT_MATCHED:'Žymens nėra',EMPTY_RULESET:'Tuščias rinkinys'};
+  const costs=Object.entries(report.costs).sort().map(([task,c])=>`<tr><td>${esc(TASKS[task]||task)}</td><td>${c.attempts}</td><td>${c.requests}</td><td>${c.repairs}</td><td>${c.refusals}</td><td>${c.failures}</td><td>${c.usable_share.numerator}/${c.usable_share.denominator}</td><td>${esc(c.model_seconds)}</td></tr>`).join('');
+  const checks=Object.entries(report.incomplete_checks).map(([tool,c])=>`<tr><td>${tool==='av'?'Defender':'YARA'}</td><td>${c.ERROR}</td><td>${c.INCONCLUSIVE}</td><td>${c.NOT_RUN}</td><td>${c.not_planned}</td></tr>`).join('');
+  return `<div><div class="eyebrow">PALYGINIMAS SU LAUKIAMU · ${same} IŠ ${Object.keys(report.comparison).length}</div>${Object.entries(report.comparison).map(([k,v])=>`<div class="detail-pair"><span>${esc(COMPARE[k]||k)}</span>${v?tag('Sutampa','good'):tag('Nesutampa','warn')}</div>`).join('')}</div>
+    <div><div class="eyebrow">FAILAI</div>${report.files.map(f=>`<div class="file-proof">${esc(f.id)} · ${f.split==='calibration'?'kalibravimas':'vertinimas'}<small>Funkcionalumas: ${esc(status[f.functionality]||f.functionality)}<br>Defender: ${esc(status[f.av_status]||f.av_status)} · YARA: ${esc(status[f.yara_status]||f.yara_status)}</small></div>`).join('')}</div>
+    <div><div class="eyebrow">SĄNAUDOS (IMITUOTAS MODELIS)</div><div class="mini-scroll"><table class="mini-table"><thead><tr><th>Užduotis</th><th>Band.</th><th>Užkl.</th><th>Tais.</th><th>Atsis.</th><th>Nes.</th><th>Tinka</th><th>s</th></tr></thead><tbody>${costs}</tbody></table></div></div>
+    <div><div class="eyebrow">NEUŽBAIGTOS PATIKROS</div><table class="mini-table"><thead><tr><th>Įrankis</th><th>ERROR</th><th>INCONCL.</th><th>NOT_RUN</th><th>Neplanuota</th></tr></thead><tbody>${checks}</tbody></table><small>„Neplanuota“ – patikros, kurių protokolas nevykdo (YARA kalibravimo failams); jos nelaikomos nesėkmėmis.</small></div>
+    ${report.retention?`<div class="detail-note">Saugojimo laikas baigėsi: ${report.retention.removed_files} failų turinys pašalintas ${esc(date(report.retention.removed_at_utc))}. Maišos, rezultatai ir sąnaudos išlieka.</div>`:''}
+    <div class="detail-note">Tai laboratorinė repeticija su nekenksmingais pakaitalais ir imituotu modeliu, ne eksperimento rezultatai.</div>`;
+}
 function resultDetail(){
+  if(S.resultKey&&(S.results.find(r=>r.key===S.resultKey)||{}).mode==='invalid')return invalidDetail();
   if(!S.result)return '<div class="empty"><div><span class="empty-symbol">◷</span>Pasirink įrašą ir peržiūrėk jo rezultatą.</div></div>';
   const {report,summary}=S.result;
   const labels={MATCHED:'Žymuo rastas',NOT_MATCHED:'Žymens nėra',NOT_DETECTED:'Neaptikta',DETECTED:'Aptikta',NOT_RUN:'Nepaleista',ERROR:'Klaida',VERIFIED:'Patikrinta'};
   const checks={functionality_passed:'Programų funkcionalumas',independent_file_writes_observed:'Nepriklausomas failų stebėjimas',yara_positive_and_negative:'YARA teigiama ir neigiama kontrolė',yara_invalid_rule_rejected:'YARA klaidos kontrolė',defender_negative_controls:'Defender neigiama kontrolė',defender_eicar_observed:'Defender EICAR kontrolė',missing_input_not_negative:'Trūkstamo failo apskaita'};
-  return `<div><div class="eyebrow">ĮRAŠO PERŽIŪRA</div><h2>${esc(summary.title)}</h2></div>${tag(summary.state,resultTone(summary))}<div><div class="detail-pair"><span class="muted">Laikas</span><span>${esc(date(summary.date))}</span></div><div class="detail-pair"><span class="muted">Failai</span><span>${summary.count}</span></div><div class="detail-pair"><span class="muted">Tipas</span><span>${esc(modes[report.mode])}</span></div></div>
+  const head=`<div><div class="eyebrow">ĮRAŠO PERŽIŪRA</div><h2>${esc(summary.title)}</h2></div>${tag(summary.state,resultTone(summary))}<div><div class="detail-pair"><span class="muted">Laikas</span><span>${esc(date(summary.date))}</span></div><div class="detail-pair"><span class="muted">Failai</span><span>${summary.count}</span></div><div class="detail-pair"><span class="muted">Tipas</span><span>${esc(modes[report.mode])}</span></div></div>`;
+  const actions=`<div class="detail-actions">${exportBlock()||button('Peržiūrėti eksportą ↗','export',true,'data-mutates')}<details><summary>Techninis įrašas</summary><pre>${esc(JSON.stringify(report,null,2))}</pre><button class="quiet" data-action="open-result">Atverti pirminį JSON ↗</button></details></div>`;
+  if(report.mode==='rehearsal_run')return head+rehearsalDetail(report)+actions;
+  return `${head}
     <div><div class="eyebrow">FAILŲ ATSAKYMAI</div>${report.files.map(row=>`<div class="file-proof">${esc(row.object_id||row.id||'Failas')}<small>${row.bytes!=null?esc(row.bytes)+' B · ':''}${row.verified===true||row.hash_verified===true?'Maiša sutampa':row.verified===false||row.hash_verified===false?'Maiša nepatvirtinta':esc(labels[row.status]||row.status||'Ataskaitos įrašas')}${row.yara_status?'<br>YARA: '+esc(labels[row.yara_status]||row.yara_status):''}${row.av_status?'<br>Defender: '+esc(labels[row.av_status]||row.av_status):''}</small></div>`).join('')}</div>
     ${report.checks?`<div><div class="eyebrow">KONTROLĖS KRITERIJAI</div>${Object.entries(report.checks).map(([key,passed])=>`<div class="file-proof">${esc(checks[key]||key)}<small>${passed===true?'Patvirtinta':'Reikia patikros'}</small></div>`).join('')}</div>`:''}
     <div class="detail-note">${report.mode==='selection_plan'?'Tai pasirinkimo planas. Failai į VM dar neperduoti.':report.mode==='selection_transfer_control'?'Patikrintas pasirinkto poaibio perdavimas. Failai nevykdyti.':'Tai kontrolinė patikra. Ji nėra tyrimo eksperimentas.'}</div>
-    <div class="detail-actions">${button('Eksportuoti ataskaitą ↗','export',true,'data-mutates')}<details><summary>Techninis įrašas</summary><pre>${esc(JSON.stringify(report,null,2))}</pre><button class="quiet" data-action="open-result">Atverti pirminį JSON ↗</button></details></div>`;
+    ${actions}`;
 }
 function researchPage(){
   const r=S.meta.research||{};
@@ -103,7 +139,7 @@ function researchPage(){
     `<form id="research-form" class="stack"><p>Įvesk esamus VM slaptažodžius. Jie laikomi tik atvertos sesijos atmintyje.</p><label class="setting-field">Fusion VM slaptažodis<input id="research-vm" type="password" autocomplete="off" required maxlength="1024"></label><label class="setting-field">AegisLab slaptažodis<input id="research-lab" type="password" autocomplete="off" required maxlength="1024"></label><button class="primary" type="submit">Prisijungti</button></form>`;
   const rh=r.rehearsal||{};
   const phase=(p,i)=>`<div class="research-step ${r.running===p.id?'running':''}"><div class="research-number">${i+1}</div><div class="grow"><div class="row research-title"><strong>${esc(p.title)}</strong>${tag(p.state==='Mac'?'Mac':'Būsena '+p.state,'purple')}${p.uac?tag('Reikės UAC'):''}${p.done?tag('Atlikta','good'):p.next?tag('Kitas'):tag('Laukia')}</div><p>${esc(p.what)}</p>${p.summary?`<div class="research-expect"><span>Gauta</span>${esc(p.summary)}</div>`:''}</div><button class="${p.allowed&&!r.busy?'primary':'secondary'}" data-rehearsal-step="${esc(p.id)}" ${p.allowed&&!r.busy?'':'disabled'}>${p.id==='plan'&&rh.finished?'Naujas':'Pradėti'}</button></div>`;
-  const compare=rh.comparison?`<div class="research-step"><div class="grow"><div class="row research-title"><strong>Palyginimas su užrašytu prieš bandymą</strong></div>${Object.entries(rh.comparison).map(([k,v])=>`<div class="research-expect"><span>${esc(k)}</span>${v.same?tag('Sutampa','good'):tag('Nesutampa','warn')}</div>`).join('')}</div></div>`:'';
+  const compare=rh.comparison?`<div class="research-step"><div class="grow"><div class="row research-title"><strong>Palyginimas su užrašytu prieš bandymą</strong></div>${Object.entries(rh.comparison).map(([k,v])=>`<div class="research-expect"><span>${esc(COMPARE[k]||k)}</span>${v.same?tag('Sutampa','good'):tag('Nesutampa','warn')}</div>`).join('')}${rh.result_key?`<div class="row"><button class="secondary" data-result="${esc(rh.result_key)}">Patikrintas rezultatas, sąnaudos ir eksportas ↗</button></div>`:''}</div></div>`:'';
   const rehearsal=rh.error?`<div class="callout">Bandymo įrašų nepavyko perskaityti: ${esc(rh.error)}</div>`:`<div class="research-section"><div class="eyebrow">BENDRAS BANDYMAS${rh.run_id?' · '+esc(rh.run_id):''}</div><p class="muted">Užfiksuotas atrankos planas → run_guard → viena ataskaitų serija → apskaita. Nekenksmingi failai; tai ne eksperimento rezultatai.</p></div>${(rh.phases||[]).map(phase).join('')}${compare}`;
   return `<section class="page">${header('Laboratorija','Septynios kontrolės su nekenksmingais failais prieš tikrą tyrimą.',button('Atverti įrašus ↗','open-research'))}
     <div class="research-layout"><div class="research-steps">${steps.map(row).join('')}${rehearsal}</div>
@@ -111,13 +147,13 @@ function researchPage(){
     <div class="panel"><div class="eyebrow">BŪSENOS</div>${state('A','A · apsauga įjungta')}${state('F','F · apsauga išjungta')}<div class="fact"><span>Sutampa su laukiamu</span>${done} iš ${steps.length}</div></div>
     <div class="panel"><div class="eyebrow">KAIP TAI VEIKIA</div><p>Kiekvienas žingsnis – vienas švarus VM ciklas: atkuriama kopija, atliekama viena patikra, rezultatas išsaugomas šiame Mac, VM vėl atkuriama. Naudojamos tik dvi mūsų nekenksmingos programos ir standartinis EICAR testinis tekstas, kuris sukuriamas tik VM viduje.</p>${r.history?`<details><summary>Veiksmų istorija</summary><pre>${esc(r.history)}</pre></details>`:''}</div></aside></div></section>`;
 }
-function resultsPage(){return `<section class="page">${header('Rezultatai','Patikros ir planai, išsaugoti už atkuriamos VM ribų.',button('Atverti aplanką ↗','open-results'))}<div class="toolbar">${segments([['all','Visi'],['vm','Windows VM'],['scanners','Skeneriai'],['plans','Planai'],['other','Kiti']],S.resultFilter,'data-result-filter')}<input id="result-search" class="search" type="search" placeholder="Ieškoti įrašo…" value="${esc(S.query)}" aria-label="Ieškoti rezultatų"></div><div class="result-layout"><div class="table-panel"><div class="table-scroll"><table class="results-table"><colgroup><col><col><col></colgroup><thead><tr><th>Įrašas</th><th>Failai</th><th>Būsena</th></tr></thead><tbody id="result-rows">${resultRows()}</tbody></table></div><div class="table-bottom"><span id="result-count">${filteredResults().length} įrašai</span><span>Originalūs įrodymai išlieka Mac</span></div></div><div class="result-detail" id="result-detail">${resultDetail()}</div></div></section>`;}
+function resultsPage(){return `<section class="page">${header('Rezultatai','Patikros ir planai, išsaugoti už atkuriamos VM ribų.',button('Atverti aplanką ↗','open-results'))}<div class="toolbar">${segments([['all','Visi'],['rehearsals','Bandymai'],['vm','Windows VM'],['scanners','Skeneriai'],['plans','Planai'],['other','Kiti']],S.resultFilter,'data-result-filter')}<input id="result-search" class="search" type="search" placeholder="Ieškoti įrašo…" value="${esc(S.query)}" aria-label="Ieškoti rezultatų"></div><div class="result-layout"><div class="table-panel"><div class="table-scroll"><table class="results-table"><colgroup><col><col><col></colgroup><thead><tr><th>Įrašas</th><th>Failai</th><th>Būsena</th></tr></thead><tbody id="result-rows">${resultRows()}</tbody></table></div><div class="table-bottom"><span id="result-count">${filteredResults().length} įrašai</span><span>Originalūs įrodymai išlieka Mac</span></div></div><div class="result-detail" id="result-detail">${resultDetail()}</div></div></section>`;}
 async function loadResult(key){
-  S.resultKey=key;S.result=null;
+  S.resultKey=key;S.result=null;S.exportPreview=null;S.resultError=null;
   if(S.page!=='results')navigate('results');
   else{document.querySelectorAll('tr[data-result]').forEach(row=>row.classList.toggle('selected',row.dataset.result===key));$('#result-detail').innerHTML='<div class="empty">Įkeliamas įrašas…</div>';}
   try{const value=await rpc('result',{key});if(S.resultKey!==key)return;S.result=value;if(S.page==='results')$('#result-detail').innerHTML=resultDetail();}
-  catch(error){toast(error.message,true);}
+  catch(error){if(S.resultKey!==key)return;S.resultError=error.message;if(S.page==='results')$('#result-detail').innerHTML=resultDetail();toast(error.message,true);}
 }
 const guideSections=[
   {title:'Pradžia',heading:'Pirmas darbas su Aegis',intro:'Mac yra tavo valdymo ir rezultatų erdvė. Windows VM atlieka paruoštas kontroles ir po jų grįžta į švarią kopiją.',steps:[['Atverk laboratoriją','Pradžios lange paspausk „Atverti laboratoriją“. Prisijungimo skydelis atsivers dešinėje.'],['Įvesk du esamus slaptažodžius','Fusion VM šifravimo ir vietinės AegisLab paskyros. Jie naudojami tik atvertai sesijai.'],['Pasirink kontrolę','Pradėk nuo eigos ir atkūrimo patikros su trimis nepavojingais tekstais.']],note:'Windows darbalaukyje kol kas prisijungiama Fusion lange. Patvirtintas valdymo ryšys pats darbalaukio neatrakina.',action:['Atverti laboratoriją ↗','lab']},
@@ -158,7 +194,9 @@ async function action(name){
     const title=$('#plan-title')?.value||'Mano pasirinkimas';
     await run(name==='check-files'?'catalog_check':'plan',{selected:[...S.selected],title},value=>{S.results=value.results;toast(name==='save-plan'?'Pasirinkimo planas išsaugotas. Failai nepaleisti.':value.report.all_verified?'Visos pasirinktų failų maišos sutampa.':'Rastas failų neatitikimas.');});return;
   }
-  if(name==='export'){if(!S.resultKey){toast('Pasirink rezultatą.');return;}const path=await pick('export');if(path)await run('export',{key:S.resultKey,path},()=>toast('Ataskaita eksportuota.'));return;}
+  if(name==='export'){if(!S.resultKey){toast('Pasirink rezultatą.');return;}const key=S.resultKey;await run('export_preview',{key},value=>{if(S.resultKey!==key)return;S.exportPreview={...value,key};$('#result-detail').innerHTML=resultDetail();});return;}
+  if(name==='export-cancel'){S.exportPreview=null;$('#result-detail').innerHTML=resultDetail();return;}
+  if(name==='export-confirm'){const p=S.exportPreview;if(!p||p.key!==S.resultKey||p.blocked)return;const path=await pick('export');if(path)await run('export',{key:p.key,path},()=>{S.exportPreview=null;$('#result-detail').innerHTML=resultDetail();toast('Ataskaita eksportuota.');});return;}
   if(name==='open-result'){await run('open_result',{key:S.resultKey});return;}
   if(name==='open-results'){await run('open_results');return;}
   if(name==='open-vm'){await run('open_vm');return;}

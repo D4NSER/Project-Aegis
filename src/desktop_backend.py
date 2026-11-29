@@ -89,10 +89,19 @@ class NativeSession(VMControlWindow):
         if self.thread.is_alive():raise ValueError('Sesijos uždarymas dar nepatvirtintas.')
 
 
-OPERATIONS={'refresh','demo','collection_load','catalog_check','plan','result','export',
+OPERATIONS={'refresh','demo','collection_load','catalog_check','plan','result','export','export_preview',
     'open_results','open_result','mount','open_vm','settings','local_control','lab_connect',
     'lab_action','lab_close','close','research_connect','research_action','research_close','open_research'}
 RESEARCH_ACTIONS={'step','continue','cancel','rehearsal'}
+
+
+def invalid_reason(exc):
+    """A short, readable reason why a result record failed its check (E2)."""
+    if isinstance(exc,FileNotFoundError):return 'Trūksta failo: '+Path(exc.filename or '').name
+    if isinstance(exc,KeyError):return 'Trūksta lauko: '+str(exc.args[0] if exc.args else '')
+    if isinstance(exc,json.JSONDecodeError):return 'Sugadintas JSON failas'
+    text=' '.join(str(exc).split())
+    return (text[:197]+'...') if len(text)>200 else (text or type(exc).__name__)
 
 
 class DesktopBackend:
@@ -121,8 +130,10 @@ class DesktopBackend:
         for path in service.result_paths(self.workspace.root):
             key=str(path.relative_to(self.workspace.root))
             try:rows.append({**service.result_summary(path,self.workspace.root),'key':key})
-            except (ValueError,OSError,KeyError,TypeError):
-                rows.append({'key':key,'title':'Įrašą reikia patikrinti','state':'Nepavyko patvirtinti','mode':'invalid','count':0,'date':''})
+            except (ValueError,OSError,KeyError,TypeError) as exc:
+                # E2: the record stays listed as unconfirmed, with the concrete reason it failed the check.
+                rows.append({'key':key,'title':'Įrašą reikia patikrinti','state':'Nepavyko patvirtinti','mode':'invalid',
+                    'count':0,'date':'','reason':invalid_reason(exc)})
         return rows
 
     def catalogue(self):
@@ -181,6 +192,8 @@ class DesktopBackend:
         if op=='result':
             path=self.result_path(args.get('key'));report=service.validated_result(path,self.workspace.root)
             return {'report':report,'summary':service.result_summary(path,self.workspace.root)}
+        if op=='export_preview':
+            return service.export_preview(self.result_path(args.get('key')),self.workspace.root)
         if op=='export':
             protected=[self.catalog['root']] if self.catalog else []
             if self.settings.get('collection_root'):protected.append(self.settings['collection_root'])

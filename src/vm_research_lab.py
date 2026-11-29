@@ -74,8 +74,20 @@ def guest_path(value):
     return path
 
 
+# Cold states made by this code, and the operator's toolchain states (MSVC Build Tools, x64 target).
+SNAPSHOT = r"Aegis-(Inert|StateA|StateF)-[0-9a-f]{16}|Aegis-[AF]-MSVC-x64"
+BUILD_TOOLS = r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"
+# The guest's build must end well before the host stops waiting for the guest program: an
+# unknown outcome would leave the VM unrestored.
+RUN_SECONDS = 300
+BUILD_GUEST_SECONDS = 240
+# Fixed before any build: optimised release build, static runtime, reproducible output (/Brepro).
+BUILD_SETTINGS = {"compile": ["/nologo", "/O2", "/MT", "/W3", "/GS", "/Brepro", "/Fecontrol.exe"],
+                  "link": ["/Brepro", "/MACHINE:X64", "/INCREMENTAL:NO"]}
+
+
 def snapshot_name(value):
-    if not isinstance(value, str) or not re.fullmatch(r"Aegis-(Inert|StateA|StateF)-[0-9a-f]{16}", value):
+    if not isinstance(value, str) or not re.fullmatch(SNAPSHOT, value):
         raise ValueError("Expected a managed cold snapshot name")
     return value
 
@@ -88,6 +100,86 @@ def restore_verified(cycle):
     snapshot = read_json(reverted).get("snapshot")
     return any(read_json(path).get("booted_snapshot") == snapshot and read_json(path).get("vm_restore_verified") is True
                for path in sorted(Path(cycle).glob("restored*.json")))
+
+
+def check_build_cycle(cycle, report, request):
+    """One build cycle's report against its request and the fetched file's own bytes."""
+    output = report.get("output") or {}
+    if (report.get("kind") != "control_build" or report.get("source_sha256") != request["source_sha256"]
+            or report.get("settings") != request["settings"] or report.get("exit_code") != 0
+            or report.get("host_target") != request["host_target"]
+            or not aegis.SHA256.fullmatch(str((report.get("compiler") or {}).get("sha256")))):
+        raise ValueError("The build report does not match the request")
+    fetched = Path(cycle) / "control.exe"
+    if not fetched.is_file() or fetched.is_symlink() or digest(fetched) != output.get("sha256"):
+        raise ValueError("The fetched output is not the reported file")
+    if guest_research_lab.pe_machine(fetched) != "AMD64" or output.get("machine") != "AMD64":
+        raise ValueError("The fetched output is not an x64 (AMD64) file")
+
+
+# Every one of these must match between the two builds: otherwise they were not made under the same conditions.
+BUILD_CONDITIONS = ("compiler", "toolset", "sdk_version", "linker_sha256", "compiler_path", "host_target", "settings")
+
+
+def rebuild_verdict(lab_root, folder, cycle_names):
+    """The control recompilation verdict, recomputed from the frozen source and the two cycles' own files."""
+    folder = Path(folder)
+    expected = read_json(folder / "expected.json")
+    if digest(folder / "control.c") != expected["source_sha256"]:
+        raise ValueError("The frozen source copy changed")
+    if len(cycle_names) != 2 or len(set(cycle_names)) != 2:
+        raise ValueError("The comparison needs two different build cycles")
+    reports, outputs = [], []
+    for name in cycle_names:
+        if not re.fullmatch(r"cycle-[0-9a-f]{32}", str(name)):
+            raise ValueError("Invalid cycle name")
+        cycle = Path(lab_root) / "cycles" / name
+        request, record = read_json(cycle / "request.json"), read_json(cycle / "cycle.json")
+        if list(cycle.glob("error-*.json")) or not (cycle / "finished.json").is_file():
+            raise ValueError("A build cycle did not finish: " + name)
+        if read_json(cycle / "finished.json").get("report_sha256") != digest(cycle / "report.json"):
+            raise ValueError("A build report changed after it was accepted: " + name)
+        if (record.get("action") != "build" or record.get("snapshot") != expected["snapshot"]
+                or request.get("rebuild_id") != folder.name or request.get("source_sha256") != expected["source_sha256"]
+                or request.get("settings") != expected["settings"] or request.get("build_tools") != expected["build_tools"]
+                or request.get("host_target") != expected["host_target"]):
+            raise ValueError("A build cycle does not belong to this comparison: " + name)
+        report = read_json(cycle / "report.json")
+        check_build_cycle(cycle, report, request)
+        reports.append(report)
+        outputs.append({"sha256": digest(cycle / "control.exe"), "bytes": (cycle / "control.exe").stat().st_size,
+                        "machine": guest_research_lab.pe_machine(cycle / "control.exe")})
+    # The second build counts only if the restore after the first was proven at the second build's own boot:
+    # a proof of the same snapshot, taken after the first cycle's revert and before the second cycle began.
+    first, second = (Path(lab_root) / "cycles" / name for name in cycle_names)
+    reverted = read_json(first / "reverted.json") if (first / "reverted.json").is_file() else {}
+    began = datetime.fromisoformat(read_json(second / "cycle.json")["started_at_utc"])
+    proven = False
+    for proof in sorted(first.glob("restored*.json")):
+        value = read_json(proof)
+        try:
+            checked = datetime.fromisoformat(value["checked_at_utc"])
+            proven = proven or (value.get("vm_restore_verified") is True
+                                and value.get("booted_snapshot") == reverted.get("snapshot") == expected["snapshot"]
+                                and datetime.fromisoformat(reverted["reverted_at_utc"]) <= checked <= began)
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not proven:
+        raise ValueError("The restore between the two builds is not proven")
+    for field in BUILD_CONDITIONS:
+        if reports[0].get(field) != reports[1].get(field):
+            raise ValueError("The two builds were not made under the same conditions: " + field)
+    records = [{"source_sha256": r["source_sha256"], "compiler": r["compiler"],
+                "settings": r["settings"]["compile"] + ["/link"] + r["settings"]["link"],
+                "output_sha256": o["sha256"]} for r, o in zip(reports, outputs)]
+    verdict = functionality_card.check_control_build(records[0], records[1])
+    machines = {o["machine"] for o in outputs}
+    observed = {"machine": outputs[0]["machine"] if len(machines) == 1 else sorted(machines),
+                "reproducible": verdict["reproducible"]}
+    return {"snapshot": expected["snapshot"], "cycles": list(cycle_names), "builds": records, "outputs": outputs,
+            "conditions": {field: reports[0].get(field) for field in BUILD_CONDITIONS},
+            "verdict": verdict, "expected": expected["expected"], "observed": observed,
+            "same_as_expected": observed == expected["expected"]}
 
 
 def read_json(path, limit=REPORT_LIMIT):
@@ -237,7 +329,7 @@ class ResearchLab:
         arguments = windows_arguments(kit / "src" / "guest_research_lab.py", "--action", action,
                                       "--request", kit / "request.json", "--output", output)
         if launcher is None:
-            code = self.connection.run(self.python, arguments, timeout=300)
+            code = self.connection.run(self.python, arguments, timeout=RUN_SECONDS)
             if not (self.connection.exists(str(output)) or self.connection.exists(str(failure))):
                 raise ValueError("Guest check left no report (exit code " + str(code) + ")")
         else:
@@ -437,6 +529,56 @@ class ResearchLab:
                     or [f["sha256"] for f in report["files"]] != [i["sha256"] for i in items]):
                 raise ValueError("YARA report does not match what was sent")
         return self.cycle("yara", request, files, check=check)
+
+    # --- control recompilation ----------------------------------------------------
+    def build(self, source, *, snapshot, rebuild_id, source_sha256):
+        """One x64 build of the frozen source copy in the toolchain snapshot; the output comes back to the Mac."""
+        source = aegis.external_path(source)
+        if source.is_symlink() or not source.is_file() or digest(source) != source_sha256:
+            raise ValueError("The frozen source copy changed after the expectation was written")
+        request = {"kind": "control_build", "rebuild_id": rebuild_id, "source": "files/control.c",
+                   "source_sha256": source_sha256, "build_tools": BUILD_TOOLS, "host_target": "arm64_amd64",
+                   "settings": BUILD_SETTINGS, "timeout_seconds": BUILD_GUEST_SECONDS}
+
+        def fetch(cycle, kit, report):
+            expected = PureWindowsPath(kit).parent / "AegisBuild" / "control" / "control.exe"
+            if str((report.get("output") or {}).get("path", "")).casefold() != str(expected).casefold():
+                raise ValueError("The build output is not in the fixed build folder")
+            self.connection.copy_from(str(expected), cycle / "control.exe")
+
+        return self.cycle("build", request, {"files/control.c": source}, state="A", snapshot=snapshot,
+                          fetch=fetch, check=lambda cycle, report: check_build_cycle(cycle, report, request))
+
+    def control_rebuild(self, source, *, snapshot):
+        """Build the same source twice, each from a fresh restore, and compare the two outputs.
+
+        The source is copied into the comparison folder together with the
+        expectation before the first build, and both builds use that copy. The
+        folder appears only once both are written. The verdict is recomputed
+        from the two cycles by `rebuild_verdict`.
+        """
+        snapshot_name(snapshot)
+        source = aegis.external_path(source)
+        builds = self.root / "builds"
+        builds.mkdir(exist_ok=True)
+        name = "build-" + uuid.uuid4().hex
+        pending = builds / (".pending-" + name)
+        pending.mkdir()
+        (pending / "control.c").write_bytes(source.read_bytes())
+        write_json(pending / "expected.json", {
+            "written_at_utc": now(), "before_any_build": True, "snapshot": snapshot,
+            "source_sha256": digest(pending / "control.c"), "build_tools": BUILD_TOOLS,
+            "host_target": "arm64_amd64", "settings": BUILD_SETTINGS,
+            "expected": {"machine": "AMD64", "reproducible": "IDENTICAL"}})
+        folder = builds / name
+        pending.rename(folder)
+        expected = read_json(folder / "expected.json")
+        cycles = [self.build(folder / "control.c", snapshot=snapshot, rebuild_id=name,
+                             source_sha256=expected["source_sha256"])[0] for _ in range(2)]
+        value = rebuild_verdict(self.root, folder, [cycle.name for cycle in cycles])
+        write_json(folder / "result.json", {"schema": 1, "kind": "control_rebuild", "recorded_at_utc": now(),
+                                            **value})
+        return folder, read_json(folder / "result.json")
 
     # --- requests built by run_guard ---------------------------------------------
     @staticmethod

@@ -298,6 +298,175 @@ class RehearsalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exactly one"):
             rehearsal_run.stand_in(b"MZ no token", OLD, "2" * 32)
 
+    # 7a: the checked result in the app, the export with its S2 check, and retention cleanup (S1).
+    def finished(self):
+        self.whole_run()
+        return self.run.root / "accounting.json"
+
+    def test_the_app_lists_and_checks_a_finished_run(self):
+        import control_panel
+        path = self.finished()
+        self.assertIn(path.resolve(), [p.resolve() for p in control_panel.result_paths(self.panel)])
+        value = control_panel.validated_result(path, self.panel)
+        self.assertEqual((value["mode"], value["run_id"], value["experiment_results"]),
+                         ("rehearsal_run", self.run.run_id, False))
+        self.assertEqual(len(value["comparison"]), 10)
+        self.assertTrue(all(value["comparison"].values()))
+        self.assertEqual(value["series_reports"], 6)
+        self.assertEqual((value["costs"]["rule"]["attempts"], value["costs"]["rule"]["repairs"]), (1, 1))
+        self.assertEqual(value["incomplete_checks"]["yara"]["not_planned"], 2)
+        self.assertEqual(sorted(f["id"] for f in value["files"]), ["C1", "CB1", "E1", "E1-v1", "EB1"])
+        self.assertIsNone(value["retention"])
+        summary = control_panel.result_summary(path, self.panel)
+        self.assertEqual((summary["title"], summary["state"]), ("Bendras bandymas (repeticija)", "10 iš 10 sutampa"))
+
+    def test_an_edited_run_record_is_listed_with_its_reason(self):
+        import control_panel
+        from desktop_backend import DesktopBackend
+        path = self.finished()
+        accounting = json.loads(path.read_text())
+        edits = {
+            "frozen plan changed": lambda: (self.run.root / "derived" / "E1-v1.bin").write_bytes(b"edited"),
+            "does not match the plan: final_av": lambda: path.write_text(json.dumps(
+                {**accounting, "expected_comparison": {**accounting["expected_comparison"], "final_av": {
+                    **accounting["expected_comparison"]["final_av"], "observed": {"E1-v1": "DETECTED"}}}})),
+            "costs differ from the attempts log": lambda: path.write_text(json.dumps(
+                {**accounting, "expected_comparison": {**accounting["expected_comparison"], "costs": {
+                    **accounting["expected_comparison"]["costs"], "observed": {}, "same": False}}})),
+        }
+        derived = (self.run.root / "derived" / "E1-v1.bin").read_bytes()
+        status = Path(self.temp.name) / "lab.json"
+        status.write_text("{}")
+        for reason, edit in edits.items():
+            with self.subTest(reason=reason):
+                edit()
+                with self.assertRaisesRegex(ValueError, reason):
+                    control_panel.validated_result(path, self.panel)
+                # E2: the app keeps the record listed, as unconfirmed, with the concrete reason.
+                (row,) = [r for r in DesktopBackend(self.panel, status).results() if r["key"].startswith("rehearsals/")]
+                self.assertEqual((row["mode"], row["state"]), ("invalid", "Nepavyko patvirtinti"))
+                self.assertIn(reason, row["reason"])
+                (self.run.root / "derived" / "E1-v1.bin").write_bytes(derived)
+                path.write_text(json.dumps(accounting))
+        self.assertTrue(all(control_panel.validated_result(path, self.panel)["comparison"].values()))
+
+    def test_the_export_preview_lists_the_archive_and_its_s2_check(self):
+        import control_panel
+        import zipfile
+        path = self.finished()
+        preview = control_panel.export_preview(path, self.panel)
+        self.assertEqual(sorted(f["name"] for f in preview["files"]),
+                         ["SKAITYK.txt", "files.csv", "report.json", "tables/costs.csv", "tables/costs.tex",
+                          "tables/generation.csv", "tables/incomplete_checks.csv"])
+        self.assertEqual((preview["findings"], preview["blocked"]), ([], False))
+        target = Path(self.temp.name) / "export.zip"
+        control_panel.export_result(path, self.panel, target)
+        with zipfile.ZipFile(target) as archive:
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        self.assertEqual(sorted(entries), sorted([f["name"] for f in preview["files"]] + ["sha256.json"]))
+        for name, content in entries.items():
+            self.assertFalse(content.startswith(b"MZ") or b"\0" in content, name)
+            self.assertNotIn("AEGIS_REHEARSAL".encode("utf-16le"), content, name)
+            self.assertNotIn(b"AEGIS_REHEARSAL", content, name)
+        # A model response or a personal path that reaches a table stops the export before anything is written.
+        response = next((self.run.root / "model" / "exchanges").glob("*/*response*.txt")).read_text()
+        HOME = "Us" + "ers"  # home-folder paths are assembled so this file holds none literally
+        for name, text, issue in (("leak.csv", response, "MODEL_EXCHANGE_TEXT"),
+                                  ("path.tex", "C:\\" + HOME + "\\Researcher\\run", "PERSONAL_PATH"),
+                                  ("mac.csv", "/" + HOME + "/researcher/aegis", "PERSONAL_PATH")):
+            with self.subTest(issue=issue):
+                extra = self.run.root / "tables" / name
+                extra.write_text(text)
+                preview = control_panel.export_preview(path, self.panel)
+                self.assertIn({"file": "tables/" + name, "issue": issue}, preview["findings"])
+                self.assertTrue(preview["blocked"])
+                blocked = Path(self.temp.name) / ("blocked-" + issue + ".zip")
+                with self.assertRaisesRegex(ValueError, "S2"):
+                    control_panel.export_result(path, self.panel, blocked)
+                self.assertFalse(blocked.exists())
+                extra.unlink()
+
+    def test_retention_cleanup_removes_content_and_keeps_the_record(self):
+        from datetime import datetime, timedelta
+        import control_panel
+        import retention
+        path = self.finished()
+        before = control_panel.validated_result(path, self.panel)
+        frozen = datetime.fromisoformat(json.loads((self.run.root / "plan.json").read_text())["frozen_at_utc"])
+        with self.assertRaisesRegex(ValueError, "nothing is removed before it"):
+            retention.cleanup(self.panel, self.run.run_id, retention_days=30, now=frozen + timedelta(days=29))
+        later = frozen + timedelta(days=30)
+        _, found = retention.candidates(self.panel, self.run.run_id)
+        listed = retention.cleanup(self.panel, self.run.run_id, retention_days=30, now=later)
+        self.assertTrue(listed["dry_run"])
+        self.assertTrue(all(p.is_file() for _, p in found))  # a dry run removes nothing
+        names = {item["path"] for item in listed["removed"]}
+        exchanges = {"model/exchanges/" + p.parent.name + "/" + p.name
+                     for p in (self.run.root / "model" / "exchanges").glob("*/*.txt")}
+        controls = {"control/" + p.parent.name + "/" + p.name for p in (self.run.root / "control").glob("*/*.bin")}
+        self.assertEqual(len(exchanges), 8)
+        self.assertEqual(len(controls), 4)
+        self.assertEqual(names, {"collection:files/" + s + ".bin" for s in ("C1", "CB1", "E1", "EB1")}
+                         | {"derived/E1-v1.bin", "rules/package-C1.json", "plan/control-marker.bin",
+                            "plan/model-responses.json"} | exchanges | controls)
+        kept = [self.run.root / n for n in ("plan.json", "accounting.json", "series.json", "rules/freeze/frozen.yar",
+                                            "tables/costs.csv", "reports/06-yara.json")]
+        record = retention.cleanup(self.panel, self.run.run_id, retention_days=30, apply=True, now=later)
+        self.assertEqual(record["removed"], listed["removed"])
+        self.assertFalse(any(p.exists() for _, p in found))
+        self.assertTrue(all(p.is_file() for p in kept))
+        self.assertEqual(list((self.run.root / "model" / "exchanges").iterdir()), [])
+        self.assertEqual(retention.candidates(self.panel, self.run.run_id)[1], [])
+        after = control_panel.validated_result(path, self.panel)
+        for field in ("comparison", "costs", "incomplete_checks", "files", "series_reports"):
+            self.assertEqual(after[field], before[field], field)
+        self.assertEqual(after["retention"]["removed_files"], len(record["removed"]))
+        self.assertIn("turinys pašalintas", control_panel.result_summary(path, self.panel)["state"])
+        with self.assertRaisesRegex(ValueError, "already removed"):
+            retention.cleanup(self.panel, self.run.run_id, retention_days=30, apply=True, now=later)
+
+    def test_an_interrupted_cleanup_is_finished_and_never_counted_as_valid(self):
+        from datetime import datetime, timedelta
+        from unittest import mock
+        import control_panel
+        import retention
+        path = self.finished()
+        frozen = datetime.fromisoformat(json.loads((self.run.root / "plan.json").read_text())["frozen_at_utc"])
+        later = frozen + timedelta(days=1)
+        original, calls = Path.unlink, []
+
+        def stopping(self_path, *args, **kwargs):
+            calls.append(self_path)
+            if len(calls) == 3:
+                raise OSError("stopped")
+            return original(self_path, *args, **kwargs)
+        with mock.patch.object(Path, "unlink", stopping), self.assertRaisesRegex(OSError, "stopped"):
+            retention.cleanup(self.panel, self.run.run_id, retention_days=1, apply=True, now=later)
+        self.assertTrue((self.run.root / "retention.partial.json").is_file())
+        with self.assertRaisesRegex(ValueError, "interrupted"):
+            control_panel.validated_result(path, self.panel)
+        # A file whose content changed after its removal was recorded is not removed.
+        name, target = retention.candidates(self.panel, self.run.run_id)[1][-1]
+        content = target.read_bytes()
+        target.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "changed after its removal was recorded"):
+            retention.cleanup(self.panel, self.run.run_id, retention_days=1, apply=True, now=later)
+        target.write_bytes(content)
+        record = retention.cleanup(self.panel, self.run.run_id, retention_days=1, apply=True, now=later)
+        self.assertFalse((self.run.root / "retention.partial.json").exists())
+        self.assertEqual(retention.candidates(self.panel, self.run.run_id)[1], [])
+        self.assertEqual(control_panel.validated_result(path, self.panel)["retention"]["removed_files"],
+                         len(record["removed"]))
+
+    def test_cleanup_refuses_unfinished_or_unknown_runs(self):
+        import retention
+        self.run.prepare_plan()
+        with self.assertRaisesRegex(ValueError, "finished run"):
+            retention.cleanup(self.panel, self.run.run_id, retention_days=0, apply=True)
+        for bad in ("../other", "plan", ""):
+            with self.subTest(run=bad), self.assertRaisesRegex(ValueError, "Invalid run ID"):
+                retention.cleanup(self.panel, bad, retention_days=0)
+
 
 if __name__ == "__main__":
     unittest.main()

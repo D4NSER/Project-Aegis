@@ -122,14 +122,15 @@ class SessionTests(unittest.TestCase):
         view = self.settle()
         self.assertTrue(view["connected"])
         self.assertNotIn("fixture", json.dumps(view))
-        self.assertEqual(self.allowed(), ["register_a"])
+        # The recompile control runs on the operator's toolchain snapshot, so it is open once connected.
+        self.assertEqual(self.allowed(), ["register_a", "build_control"])
         with self.assertRaisesRegex(ValueError, "neprieinamas"):
             self.session.submit("step", "av_control")
         self.session.submit("step", "register_a")
         view = self.settle()
         self.assertTrue(view["steps"][0]["result"]["ok"], view["status"])
         self.assertIn("sutampa su laukiamu", view["status"])
-        self.assertEqual(self.allowed(), ["eicar_realtime", "make_f"])
+        self.assertEqual(self.allowed(), ["eicar_realtime", "make_f", "build_control"])
         # The real-time control needs the lab desktop: the session waits for the operator.
         self.session.submit("step", "eicar_realtime")
         view = self.settle(waiting=True)
@@ -200,7 +201,7 @@ class SessionTests(unittest.TestCase):
         view = self.settle()
         self.assertIn("Nepavyko", view["status"])
         self.assertFalse(view["steps"][0]["result"]["ok"])
-        self.assertEqual(self.allowed(), ["register_a"])
+        self.assertEqual(self.allowed(), ["register_a", "build_control"])
 
 
 class OutcomeTests(unittest.TestCase):

@@ -628,3 +628,65 @@ class RehearsalRun:
         return {key: {"expected": expected[key], "observed": observed[key], "same": expected[key] == observed[key]}
                 for key in ("model_control", "functionality", "calibration_av", "rule_session", "rule", "final_av",
                             "final_yara", "guard_refusals", "accounting", "costs")}
+
+
+def validated_result(path, panel):
+    """A finished rehearsal run, checked from its saved evidence, as the app shows and exports it.
+
+    Every planned hash must still hold, except for content removed under the
+    retention rule (which then must be absent and recorded with the same hash);
+    the final report, the series and the attempts log must belong to the run.
+    """
+    root = Path(path).parent
+    if (root / "retention.partial.json").exists():
+        raise ValueError("The retention cleanup of this run was interrupted; run it again to finish")
+    plan = read(root / "plan.json")
+    retention = read(root / "retention.json") if (root / "retention.json").is_file() else None
+    removed = {item["path"]: item["sha256"] for item in (retention or {}).get("removed", [])}
+    for name, expected in plan["hashes"].items():
+        if name in removed:
+            if (root / name).exists() or removed[name] != expected:
+                raise ValueError("Retention record does not match the plan: " + name)
+        elif aegis.digest(root / name) != expected:
+            raise ValueError("The frozen plan changed: " + name)
+    collection = aegis.external_path(panel) / "rehearsal-collections" / root.name
+    for name, expected in plan["catalog_sha256"].items():
+        if aegis.digest(collection / "catalog" / (name + ".csv")) != expected:
+            raise ValueError("The rehearsal catalogue changed after the plan was frozen")
+    report = read(Path(path))
+    if (report.get("run_id") != root.name or plan.get("run_id") != root.name or report.get("mode") != "rehearsal"
+            or report.get("experiment_results") is not False or "expected_comparison" not in report):
+        raise ValueError("Not the final report of this rehearsal run")
+    series = read(root / "series.json")
+    if series.get("run_id") != root.name:
+        raise ValueError("The detector series belongs to another run")
+    for relative in series["reports"]:
+        if read(root / relative).get("run_id") != root.name:
+            raise ValueError("A series report belongs to another run: " + relative)
+    log = root / "model" / "log"
+    records = generation_log.GenerationLog(log, create=False).records() if log.is_dir() else []
+    comparison = report["expected_comparison"]
+    # The stored comparison must agree with the plan's expectations, with itself and with the attempts log.
+    expected = {k: v for k, v in read(root / "expected.json").items() if k not in {"written_at_utc", "before_any_check"}}
+    if set(comparison) != set(expected):
+        raise ValueError("The comparison does not cover the planned expectations")
+    for key, item in comparison.items():
+        if item.get("expected") != expected[key] or item.get("same") is not (item["expected"] == item.get("observed")):
+            raise ValueError("The comparison record does not match the plan: " + key)
+    figures = cost_table.costs(records)
+    recounted = {task: {"attempts": item["attempts"], "requests": item["requests"], "repairs": item["repairs"],
+                        "refusals": item["refusals"], "failures": item["failures"],
+                        "model_seconds": item["model_seconds"], "manual_wait_seconds": item["manual_wait_seconds"],
+                        "usable": [item["usable_share"]["numerator"], item["usable_share"]["denominator"]]}
+                 for task, item in figures.items()}
+    if "costs" in comparison and comparison["costs"]["observed"] != recounted:
+        raise ValueError("The recorded costs differ from the attempts log")
+    return {"mode": "rehearsal_run", "run_id": root.name, "created_at_utc": plan["frozen_at_utc"],
+            "experiment_results": False, "protocol_version": plan.get("protocol_version"),
+            "files": [{"id": row["sample_id"], "split": row["split"], "functionality": row["functionality"],
+                       "av_status": row["av_status"], "yara_status": row["yara_status"]} for row in report["rows"]],
+            "comparison": {key: item["same"] for key, item in comparison.items()},
+            "comparison_details": comparison, "series_reports": len(series["reports"]),
+            "costs": figures, "incomplete_checks": cost_table.incomplete_checks(report),
+            "retention": None if retention is None else {"removed_files": len(removed),
+                                                         "removed_at_utc": retention["removed_at_utc"]}}

@@ -17,7 +17,12 @@ Runs inside the Windows guest from a kit that the host prepared. Actions:
                    matches, as the results record rule acceptance expects;
 * functionality  - files are launched under Process Monitor exactly as their
                    functionality card says; the run records and the CSV export
-                   go back to the host, which applies the card evaluator.
+                   go back to the host, which applies the card evaluator;
+* build          - the toolchain snapshot: one harmless C source is compiled
+                   for x64 with the installed MSVC Build Tools (ARM64-hosted
+                   compiler) and fixed settings, in a fixed folder that must be
+                   absent before the build; the output's hash and PE machine
+                   are reported, and the host fetches the file.
 
 Nothing here changes protection, network or license settings. A failed
 action leaves a failure record instead of a report.
@@ -35,11 +40,13 @@ import subprocess
 import time
 import uuid
 
+import re
+
 import guest_research_scan as scan
 
 # The official harmless 68-byte EICAR test text; written only inside the guest.
 EICAR = base64.b64decode("WDVPIVAlQEFQWzRcUFpYNTQoUF4pN0NDKTd9JEVJQ0FSLVNUQU5EQVJELUFOVElWSVJVUy1URVNULUZJTEUhJEgrSCo=")
-ACTIONS = ("probe", "eicar_realtime", "eicar_custom", "av", "yara", "candidate", "functionality")
+ACTIONS = ("probe", "eicar_realtime", "eicar_custom", "av", "yara", "candidate", "functionality", "build")
 ELEVATED = {"eicar_realtime", "eicar_custom", "av", "functionality"}
 POLICY_KEY = r"HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection"
 
@@ -370,6 +377,81 @@ def functionality(system, card, runs, *, procmon, procmon_sha256, work):
             "monitor": monitor, "csv": csv_path.name if captured else None, "finished_at_utc": system.now()}
 
 
+BUILD_SETTING = re.compile(r"/[A-Za-z0-9:._+-]{1,40}")
+PE_MACHINES = {0x8664: "AMD64", 0xAA64: "ARM64", 0x14C: "I386"}
+
+
+def pe_machine(path):
+    """The COFF machine of a PE file, by name."""
+    content = Path(path).read_bytes()[:4096]
+    if content[:2] != b"MZ" or len(content) < 0x40:
+        raise ValueError("The build output is not a PE file")
+    offset = int.from_bytes(content[0x3C:0x40], "little")
+    if content[offset:offset + 4] != b"PE\0\0":
+        raise ValueError("The build output has no PE header")
+    machine = int.from_bytes(content[offset + 4:offset + 6], "little")
+    return PE_MACHINES.get(machine, hex(machine))
+
+
+def control_build(system, request, root):
+    """Compile one harmless C source with fixed settings; the folder is the same in every cycle."""
+    source = root / request["source"]
+    if sha256(source) != request["source_sha256"]:
+        raise ValueError("The source differs from the one the host sent")
+    settings = request["settings"]
+    if (set(settings) != {"compile", "link"}
+            or not all(isinstance(v, str) and BUILD_SETTING.fullmatch(v) for k in settings for v in settings[k])):
+        raise ValueError("Build settings must be plain compiler and linker switches")
+    limit = request.get("timeout_seconds")
+    if type(limit) is not int or not 0 < limit <= 270:
+        raise ValueError("The build needs a time limit shorter than the host's wait for the guest program")
+    if request["host_target"] != "arm64_amd64":
+        raise ValueError("Only the ARM64-hosted x64 build environment is prepared")
+    tools = Path(request["build_tools"])
+    vcvars = tools / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat"
+    compilers = sorted(tools.glob("VC/Tools/MSVC/*/bin/HostARM64/x64/cl.exe"))
+    if not vcvars.is_file() or len(compilers) != 1:
+        raise ValueError("Expected one MSVC toolset with an ARM64-hosted x64 compiler; found "
+                         + str(len(compilers)))
+    compiler = compilers[0]
+    # Fixed path, so both builds see the same conditions; it must be gone after each restore.
+    folder = root.parent / "AegisBuild" / "control"
+    if folder.exists():
+        raise ValueError("A build folder from an earlier cycle is present: the VM was not restored")
+    folder.mkdir(parents=True)
+    (folder / "control.c").write_bytes(source.read_bytes())
+    script = folder.parent / "build.cmd"
+    lines = ["@echo off", 'cd /d "' + str(folder) + '" || exit /b 91',
+             'call "' + str(vcvars) + '" ' + request["host_target"] + " >nul || exit /b 90",
+             "echo %WindowsSDKVersion%> ..\\sdk.txt", "where cl > ..\\where.txt", "cl > ..\\banner.txt 2>&1",
+             "cl " + " ".join(settings["compile"]) + " control.c /link " + " ".join(settings["link"])
+             + " > ..\\build.log 2>&1", "exit /b %ERRORLEVEL%"]
+    script.write_bytes(("\r\n".join(lines) + "\r\n").encode("ascii"))
+    answer = system.run([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe"),
+                         "/d", "/c", str(script)], limit)
+    read = lambda name: (folder.parent / name).read_text(encoding="utf-8", errors="replace") \
+        if (folder.parent / name).is_file() else ""
+    where = [line.strip() for line in read("where.txt").splitlines() if line.strip()]
+    banner = re.search(r"Compiler Version (\S+) for (\S+)", read("banner.txt"))
+    output = folder / "control.exe"
+    value = {"schema": 1, "kind": "control_build", "source_sha256": request["source_sha256"],
+             "settings": settings, "host_target": request["host_target"], "exit_code": answer["exit_code"],
+             "toolset": compiler.parents[3].name, "sdk_version": read("sdk.txt").strip().rstrip("\\") or None,
+             "compiler_path": str(compiler), "compiler_used": where[0] if where else None,
+             "compiler": {"name": "MSVC cl.exe (HostARM64, x64 target)",
+                          "version": banner.group(1) if banner else "", "sha256": sha256(compiler)},
+             "linker_sha256": sha256(compiler.with_name("link.exe")) if compiler.with_name("link.exe").is_file()
+             else None, "log": read("build.log")[-4000:], "output": None, "finished_at_utc": system.now()}
+    if answer["exit_code"] != 0 or not output.is_file():
+        raise ValueError("The build failed (exit code " + str(answer["exit_code"]) + "): " + value["log"][-600:])
+    if (value["compiler_used"] or "").casefold() != str(compiler).casefold() or not banner \
+            or banner.group(2) != "x64":
+        raise ValueError("The build did not use the ARM64-hosted x64 compiler: " + str(value["compiler_used"]))
+    value["output"] = {"path": str(output), "sha256": sha256(output), "bytes": output.stat().st_size,
+                       "machine": pe_machine(output)}
+    return value
+
+
 def write_new(path, value):
     scan.write_new(path, value)
 
@@ -405,6 +487,8 @@ def perform(system, action, request, root):
             value["yara_version"] = text if answer["exit_code"] == 0 and scan.YARA_VERSION.fullmatch(text) else None
         except (subprocess.TimeoutExpired, OSError):
             value["yara_version"] = None
+    elif action == "build":
+        value = control_build(system, request, root)
     elif action == "functionality":
         runs = [{**f, "path": str(root / f["path"])} for f in request["files"]]
         value = functionality(system, request["card"], runs, procmon=request["procmon"],

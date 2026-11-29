@@ -662,3 +662,271 @@ class HostLabTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- control recompilation with MSVC (7a) ------------------------------------------
+TOOLCHAIN = "Aegis-A-MSVC-x64"
+BANNER = "Microsoft (R) C/C++ Optimizing Compiler Version 19.44.35215 for x64\nusage: cl [ option... ]\n"
+
+
+def x64_program(body=b"AEGIS_OK"):
+    """A tiny PE stand-in whose COFF machine is AMD64; nothing is compiled or run."""
+    header = bytearray(0x80)
+    header[0:2] = b"MZ"
+    header[0x3C:0x40] = (0x40).to_bytes(4, "little")
+    header[0x40:0x44] = b"PE\0\0"
+    header[0x44:0x46] = (0x8664).to_bytes(2, "little")
+    return bytes(header) + body
+
+
+class GuestBuildTests(unittest.TestCase):
+    """The guest action on a fake Build Tools folder; the fake cmd.exe writes what the script would."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        base = Path(self.temp.name)
+        self.tools = base / "BuildTools"
+        (self.tools / "VC" / "Auxiliary" / "Build").mkdir(parents=True)
+        (self.tools / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat").write_text("@rem stand-in")
+        self.cl = self.tools / "VC" / "Tools" / "MSVC" / "14.44.35207" / "bin" / "HostARM64" / "x64" / "cl.exe"
+        self.cl.parent.mkdir(parents=True)
+        self.cl.write_bytes(b"compiler stand-in")
+        self.cl.with_name("link.exe").write_bytes(b"linker stand-in")
+        self.root = base / "Local" / ("AegisResearch-" + "c" * 32)
+        (self.root / "files").mkdir(parents=True)
+        (self.root / "files" / "control.c").write_text("int main(void) { return 0; }\n")
+        self.output, self.used, self.scripts = x64_program(), str(self.cl), []
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def request(self, **changes):
+        return {"source": "files/control.c", "source_sha256": lab.sha256(self.root / "files" / "control.c"),
+                "build_tools": str(self.tools), "host_target": "arm64_amd64",
+                "settings": vm_research_lab.BUILD_SETTINGS,
+                "timeout_seconds": vm_research_lab.BUILD_GUEST_SECONDS, **changes}
+
+    def cmd(self, arguments, timeout):
+        script = Path(arguments[-1])
+        self.scripts.append(script.read_text())
+        folder = script.parent
+        (folder / "sdk.txt").write_text("10.0.26100.0\\\n")
+        (folder / "where.txt").write_text(self.used + "\n")
+        (folder / "banner.txt").write_text(BANNER)
+        (folder / "build.log").write_text("control.c\n")
+        (folder / "control" / "control.exe").write_bytes(self.output)
+        return {"exit_code": 0, "stdout": "", "stderr": ""}
+
+    def test_one_build_reports_compiler_settings_and_x64_output(self):
+        report = lab.control_build(FakeSystem([STATE_A], run=self.cmd), self.request(), self.root)
+        self.assertEqual((report["output"]["machine"], report["toolset"], report["sdk_version"]),
+                         ("AMD64", "14.44.35207", "10.0.26100.0"))
+        self.assertEqual(report["compiler"], {"name": "MSVC cl.exe (HostARM64, x64 target)", "version": "19.44.35215",
+                                              "sha256": lab.sha256(self.cl)})
+        self.assertEqual(report["output"]["sha256"], lab.sha256(self.root.parent / "AegisBuild" / "control"
+                                                                / "control.exe"))
+        (script,) = self.scripts
+        self.assertIn('call "' + str(self.tools / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat")
+                      + '" arm64_amd64', script)
+        self.assertIn("cl /nologo /O2 /MT /W3 /GS /Brepro /Fecontrol.exe control.c /link /Brepro /MACHINE:X64 "
+                      "/INCREMENTAL:NO", script)
+
+    def test_a_build_folder_left_from_an_earlier_cycle_stops_the_build(self):
+        lab.control_build(FakeSystem([STATE_A], run=self.cmd), self.request(), self.root)
+        with self.assertRaisesRegex(ValueError, "earlier cycle"):
+            lab.control_build(FakeSystem([STATE_A], run=self.cmd), self.request(), self.root)
+
+    def test_unsafe_settings_another_compiler_or_changed_source_are_refused(self):
+        unsafe = {"compile": ["/O2", "& del x"], "link": []}
+        with self.assertRaisesRegex(ValueError, "plain compiler and linker switches"):
+            lab.control_build(FakeSystem([STATE_A], run=self.cmd), self.request(settings=unsafe), self.root)
+        with self.assertRaisesRegex(ValueError, "ARM64-hosted x64 build environment"):
+            lab.control_build(FakeSystem([STATE_A], run=self.cmd), self.request(host_target="arm64"), self.root)
+        with self.assertRaisesRegex(ValueError, "differs from the one the host sent"):
+            lab.control_build(FakeSystem([STATE_A], run=self.cmd), self.request(source_sha256="0" * 64), self.root)
+        for limit in (None, 600, 0, "240"):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "time limit"):
+                lab.control_build(FakeSystem([STATE_A], run=self.cmd), self.request(timeout_seconds=limit), self.root)
+        self.used = r"C:\Other\cl.exe"
+        with self.assertRaisesRegex(ValueError, "did not use the ARM64-hosted x64 compiler"):
+            lab.control_build(FakeSystem([STATE_A], run=self.cmd), self.request(), self.root)
+
+
+class HostBuildTests(unittest.TestCase):
+    """Two builds from fresh restores of the toolchain snapshot, compared on the Mac."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.temp.name) / "panel"
+        self.workspace.mkdir()
+        self.vm = FakeVM([TOOLCHAIN], self.answer)
+        self.lab = vm_research_lab.ResearchLab(self.vm, self.workspace, username="AegisLab", credential="x",
+                                               tools=TOOLS, prompt=lambda m: None, progress=lambda m: None,
+                                               poll_seconds=0, wait_limit=5)
+        self.source = Path(self.temp.name) / "control.c"
+        self.source.write_text("int main(void) { return 0; }\n")
+        self.outputs = [x64_program(), x64_program()]
+        self.sdks = ["10.0.26100.0", "10.0.26100.0"]
+        self.machines = ["AMD64", "AMD64"]
+        self.root = self.workspace / "research-lab"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def answer(self, action, request, kit, vm, elevated):
+        import hashlib
+        self.assertEqual((action, elevated), ("build", False))
+        folder = kit.rsplit("\\", 1)[0] + r"\AegisBuild\control"
+        if key(folder) in vm.fs:
+            raise ValueError("A build folder from an earlier cycle is present: the VM was not restored")
+        vm.mkdir(folder)
+        output = self.outputs.pop(0)
+        vm.fs[key(folder + r"\control.exe")] = output
+        return {"kind": "control_build", "run_id": request["run_id"], "source_sha256": request["source_sha256"],
+                "settings": request["settings"], "host_target": request["host_target"], "exit_code": 0,
+                "toolset": "14.44.35207", "sdk_version": self.sdks.pop(0), "linker_sha256": "f" * 64,
+                "compiler_path": r"C:\BuildTools\VC\Tools\MSVC\14.44.35207\bin\HostARM64\x64\cl.exe",
+                "compiler": {"name": "MSVC cl.exe (HostARM64, x64 target)", "version": "19.44.35230",
+                             "sha256": "e" * 64},
+                "output": {"path": folder + r"\control.exe", "sha256": hashlib.sha256(output).hexdigest(),
+                           "bytes": len(output), "machine": self.machines.pop(0)}}
+
+    def step(self):
+        import research_session
+        return research_session.step_results(self.workspace)[1]["build_control"]
+
+    def test_two_identical_builds_pass_the_control(self):
+        import research_session
+        folder, result = self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        self.assertEqual(result["verdict"], {"same_conditions": True, "reproducible": "IDENTICAL"})
+        self.assertTrue(result["same_as_expected"])
+        self.assertEqual(result["conditions"]["sdk_version"], "10.0.26100.0")
+        self.assertEqual(self.vm.calls.count("revert:" + TOOLCHAIN), 4)  # before and after each build
+        expected = json.loads((folder / "expected.json").read_text())
+        started = [json.loads((self.root / "cycles" / c / "cycle.json").read_text())["started_at_utc"]
+                   for c in result["cycles"]]
+        self.assertTrue(expected["before_any_build"] and expected["written_at_utc"] < min(started))
+        # Both cycles used the copy frozen with the expectation, and name this comparison.
+        for name in result["cycles"]:
+            request = json.loads((self.root / "cycles" / name / "request.json").read_text())
+            self.assertEqual((request["rebuild_id"], request["source_sha256"]),
+                             (folder.name, expected["source_sha256"]))
+        self.assertEqual(lab.sha256(folder / "control.c"), lab.sha256(self.source))
+        step = self.step()
+        self.assertTrue(step["ok"], step)
+        self.assertTrue(step["summary"].startswith("IDENTICAL · AMD64"))
+        self.assertEqual(research_session.restore_status(self.root / "cycles" / result["cycles"][0]), "VERIFIED")
+
+    def test_different_outputs_are_recorded_and_do_not_pass(self):
+        self.outputs = [x64_program(b"one"), x64_program(b"two")]
+        _, result = self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        self.assertEqual(result["verdict"]["reproducible"], "DIFFERENT")
+        self.assertFalse(result["same_as_expected"])
+        self.assertFalse(self.step()["ok"])
+        self.assertTrue(self.step()["summary"].startswith("DIFFERENT"))
+
+    def test_another_sdk_in_one_build_is_not_the_same_conditions(self):
+        self.sdks = ["10.0.26100.0", "10.0.22621.0"]
+        with self.assertRaisesRegex(ValueError, "same conditions: sdk_version"):
+            self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        self.assertFalse(self.step()["ok"])
+
+    def test_the_verdict_is_recomputed_from_the_cycles_and_their_files(self):
+        folder, result = self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        stored = (folder / "result.json").read_text()
+        first, second = (self.root / "cycles" / c for c in result["cycles"])
+        cases = {
+            "two different build cycles": lambda: (folder / "result.json").write_text(
+                json.dumps({**json.loads(stored), "cycles": [first.name, first.name]})),
+            "not the reported file": lambda: (second / "control.exe").unlink(),
+            "frozen source copy changed": lambda: (folder / "control.c").write_text("int main(void) { return 1; }\n"),
+            "stored result differs": lambda: (folder / "result.json").write_text(
+                json.dumps({**json.loads(stored), "observed": {"machine": "AMD64", "reproducible": "IDENTICAL"},
+                            "outputs": []})),
+        }
+        exe, source = (second / "control.exe").read_bytes(), (folder / "control.c").read_bytes()
+        for reason, edit in cases.items():
+            with self.subTest(reason=reason):
+                edit()
+                step = self.step()
+                self.assertFalse(step["ok"])
+                self.assertIn(reason, step["summary"])
+                (folder / "result.json").write_text(stored)
+                (second / "control.exe").write_bytes(exe)
+                (folder / "control.c").write_bytes(source)
+        self.assertTrue(self.step()["ok"])
+
+    def test_a_match_needs_the_restore_proven_between_the_builds(self):
+        folder, result = self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        first, second = (self.root / "cycles" / c for c in result["cycles"])
+        (proof,) = first.glob("restored*.json")
+        original = proof.read_text()
+        began = json.loads((second / "cycle.json").read_text())["started_at_utc"]
+        value = json.loads(original)
+        cases = {"missing": None,
+                 "taken after the second build began": {**value, "checked_at_utc": "2999-01-01T00:00:00+00:00"},
+                 "another snapshot": {**value, "booted_snapshot": "Aegis-Inert-" + "5" * 16},
+                 "not verified": {**value, "vm_restore_verified": False},
+                 "unreadable time": {**value, "checked_at_utc": None}}
+        for name, edit in cases.items():
+            with self.subTest(case=name):
+                if edit is None:
+                    proof.unlink()
+                else:
+                    proof.write_text(json.dumps(edit))
+                step = self.step()
+                self.assertFalse(step["ok"])
+                self.assertIn("restore between the two builds is not proven", step["summary"])
+                proof.write_text(original)
+        self.assertLess(value["checked_at_utc"], began)
+        self.assertTrue(self.step()["ok"])
+
+    def test_an_invalid_expectation_time_never_blocks_the_laboratory(self):
+        import research_session
+        folder, _ = self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        for bad, name in ((None, "build-null"), (12, "build-number"), ("yesterday", "build-text"),
+                          ("2026-11-29T09:00:00", "build-naive")):
+            (self.root / "builds" / name).mkdir()
+            (self.root / "builds" / name / "expected.json").write_text(json.dumps({"written_at_utc": bad}))
+        states, results = research_session.step_results(self.workspace)
+        self.assertEqual(results["build_control"]["cycle"], folder.name)  # the valid comparison is the latest
+        self.assertTrue(results["build_control"]["ok"])
+
+    def test_the_file_header_decides_the_target(self):
+        arm = bytearray(x64_program())
+        arm[0x44:0x46] = (0xAA64).to_bytes(2, "little")
+        self.outputs = [bytes(arm)]  # the report claims AMD64; the fetched file says ARM64
+        with self.assertRaisesRegex(ValueError, "not an x64"):
+            self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        self.assertFalse(self.step()["ok"])
+
+    def test_an_unrestored_build_folder_stops_the_control(self):
+        self.vm.keep_on_revert = key(LOCAL + r"\AegisBuild")  # a revert that leaves the build folder behind
+        with self.assertRaisesRegex(ValueError, "earlier cycle"):
+            self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        self.assertEqual(self.step()["summary"], "Kompiliavimas nebaigtas")
+
+    def test_an_interrupted_record_never_blocks_the_laboratory(self):
+        import research_session
+        builds = self.root / "builds"
+        (builds / "build-interrupted").mkdir(parents=True)          # stopped before its expectation was written
+        (builds / ".pending-build-x").mkdir()                       # never published
+        states, results = research_session.step_results(self.workspace)
+        self.assertFalse(results["build_control"]["ok"])
+        (builds / "build-broken").mkdir()
+        (builds / "build-broken" / "expected.json").write_text('{"written_at_utc": "2026')  # half written
+        self.assertFalse(research_session.step_results(self.workspace)[1]["build_control"]["ok"])
+        # A complete comparison is still found and judged beside the broken ones.
+        self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        self.assertTrue(self.step()["ok"])
+
+    def test_the_guest_build_ends_before_the_host_stops_waiting(self):
+        self.assertLessEqual(vm_research_lab.BUILD_GUEST_SECONDS + 30, vm_research_lab.RUN_SECONDS)
+        self.assertLess(270, vm_research_lab.RUN_SECONDS)  # the guest refuses any longer limit
+
+    def test_only_managed_snapshot_names_are_reverted(self):
+        for name in ("Aegis-A-MSVC-x64", "Aegis-F-MSVC-x64", "Aegis-Inert-" + "a" * 16):
+            self.assertEqual(vm_research_lab.snapshot_name(name), name)
+        for name in ("Snapshot", "Aegis-A-MSVC-arm64", "Aegis-A-MSVC-x64 ", "Aegis-B-MSVC-x64"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                vm_research_lab.snapshot_name(name)

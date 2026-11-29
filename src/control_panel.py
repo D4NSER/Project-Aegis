@@ -385,7 +385,8 @@ def result_paths(workspace):
                           ('vm-controls', 'session-*/cycle-*/report.json'),
                           ('lab-preparation','preparation-*/report.json'),
                           ('selection-transfers','transfer-*/report.json'),
-                          ('scanner-checks','scan-'+'?'*32+'.json')]:
+                          ('scanner-checks','scan-'+'?'*32+'.json'),
+                          ('rehearsals','run-*/accounting.json')]:
         folder = root / name
         if folder.is_symlink():
             continue
@@ -406,6 +407,9 @@ def validated_result(path, workspace):
     path = path.resolve()
     if path not in [p.resolve() for p in result_paths(root)]:
         raise ValueError('Rezultatas nepriklauso šiai programai.')
+    if path.name == 'accounting.json' and path.parent.parent.name == 'rehearsals':
+        from rehearsal_run import validated_result as validate_rehearsal
+        return validate_rehearsal(path, root)
     value = read_json(path)
     if value.get('mode')=='selection_transfer_control':
         from vm_selection_transfer import validated_result as validate_transfer_result
@@ -445,7 +449,11 @@ def cleanup_confirmed(path):
 def result_summary(path, workspace):
     value = validated_result(path, workspace)
     mode = value['mode']
-    if mode=='selection_transfer_control':
+    if mode=='rehearsal_run':
+        same=sum(1 for v in value['comparison'].values() if v)
+        state=str(same)+' iš '+str(len(value['comparison']))+' sutampa'+(' · turinys pašalintas' if value['retention'] else '')
+        title='Bendras bandymas (repeticija)'
+    elif mode=='selection_transfer_control':
         state=('Maišos sutampa' if value['all_verified'] else 'Perdavimo neatitikimas')+(' · VM atkurta' if path.with_name('restoration.json').is_file() else ' · atkūrimas laukia')
         title='Pasirinkto poaibio perdavimas į VM'
     elif mode=='benign_pe_rehearsal':
@@ -472,15 +480,11 @@ def result_summary(path, workspace):
             'title': title, 'state': state, 'count': len(value['files']), 'mode': mode}
 
 
-def export_result(path, workspace, destination, protected_roots=()):
+def export_contents(path, workspace):
+    """The files an export of one result would contain, by archive name."""
     value = validated_result(path, workspace)
-    destination = external_path(destination)
-    for source in protected_roots:
-        source = external_path(source)
-        if destination == source or source in destination.parents:
-            raise ValueError('Eksporto negalima rašyti į tik skaitomą kolekciją. Pasirink Mac rezultatų aplanką.')
-    if destination.exists():
-        raise ValueError('Eksportui pasirink naują failo vardą; esamų failų neperrašome.')
+    if value['mode'] == 'rehearsal_run':
+        return value, rehearsal_export(path, value)
     table = io.StringIO(newline='')
     writer = csv.writer(table)
     writer.writerow(['id', 'bytes', 'sha256', 'verified', 'literal_marker_found', 'av_status', 'yara_status'])
@@ -531,6 +535,85 @@ def export_result(path, workspace, destination, protected_roots=()):
         if path.with_name('restoration.json').is_file():files['restoration.json']=path.with_name('restoration.json').read_bytes()
         files['SKAITYK.txt']=('Project Aegis\nPasirinkto poaibio baitų perdavimo patikra.\n'
             'Failai nevykdyti; AV ir YARA nepaleistos. Tai ne tyrimo eksperimentas.\n').encode('utf-8')
+    return value, files
+
+
+def rehearsal_export(path, value):
+    """A rehearsal run's export: the checked summary and its tables; no file content or model text."""
+    table = io.StringIO(newline='')
+    writer = csv.writer(table)
+    writer.writerow(['id', 'split', 'functionality', 'av_status', 'yara_status'])
+    for row in value['files']:
+        writer.writerow([row['id'], row['split'], row['functionality'], row['av_status'], row['yara_status']])
+    files = {'report.json': json.dumps(value, indent=2, ensure_ascii=False).encode(),
+             'files.csv': table.getvalue().encode('utf-8-sig')}
+    tables = Path(path).parent / 'tables'
+    for item in sorted(tables.glob('*')) if tables.is_dir() else []:
+        if item.is_file() and not item.is_symlink() and item.suffix in {'.csv', '.tex'}:
+            files['tables/' + item.name] = item.read_bytes()
+    files['SKAITYK.txt'] = ('Project Aegis\nLaboratorinė repeticija su nekenksmingais pakaitalais ir imituotu modeliu.\n'
+                            'Tai ne eksperimento rezultatai. Eksporte nėra failų turinio ir modelio atsakymų tekstų.\n'
+                            ).encode('utf-8')
+    return files
+
+
+_HOME = b'Users'  # kept apart so this file holds no literal home-folder path
+SENSITIVE_PATTERNS = [(re.compile(rb'/' + _HOME + rb'/[^/\s"]+'), 'PERSONAL_PATH'),
+                      # A Windows home folder, also JSON-escaped (two backslashes); every account name counts.
+                      (re.compile(rb'(?i)\b[A-Z]:\\{1,2}' + _HOME + rb'\\{1,2}[^\\\s"/]+'), 'PERSONAL_PATH'),
+                      (re.compile(rb'(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b'), 'EMAIL_ADDRESS')]
+
+
+def public_safety(files, path=None):
+    """S2: findings that would make an export unsuitable for publication.
+
+    File content (binary data or an executable header), model exchange texts of
+    the result's run, personal machine paths and e-mail addresses are reported
+    per archive entry.
+    """
+    findings = []
+    exchanges = []
+    if path is not None:
+        folder = Path(path).parent / 'model' / 'exchanges'
+        for text in sorted(folder.glob('*/*.txt')) if folder.is_dir() else []:
+            content = text.read_bytes().strip()
+            if len(content) >= 40:
+                exchanges.append(content)
+    for name, content in files.items():
+        if content[:2] == b'MZ' or b'\0' in content[:65536]:
+            findings.append({'file': name, 'issue': 'FILE_CONTENT'})
+        if any(text in content for text in exchanges):
+            findings.append({'file': name, 'issue': 'MODEL_EXCHANGE_TEXT'})
+        for pattern, issue in SENSITIVE_PATTERNS:
+            if pattern.search(content):
+                findings.append({'file': name, 'issue': issue})
+    return findings
+
+
+STRICT_EXPORT_MODES = {'rehearsal_run'}
+
+
+def export_preview(path, workspace):
+    """What an export would contain, and the S2 findings, before anything is written."""
+    value, files = export_contents(path, workspace)
+    findings = public_safety(files, path)
+    return {'mode': value['mode'], 'files': [{'name': name, 'bytes': len(content),
+                                              'sha256': hashlib.sha256(content).hexdigest()}
+                                             for name, content in files.items()],
+            'findings': findings, 'blocked': bool(findings) and value['mode'] in STRICT_EXPORT_MODES}
+
+
+def export_result(path, workspace, destination, protected_roots=()):
+    destination = external_path(destination)
+    for source in protected_roots:
+        source = external_path(source)
+        if destination == source or source in destination.parents:
+            raise ValueError('Eksporto negalima rašyti į tik skaitomą kolekciją. Pasirink Mac rezultatų aplanką.')
+    if destination.exists():
+        raise ValueError('Eksportui pasirink naują failo vardą; esamų failų neperrašome.')
+    value, files = export_contents(path, workspace)
+    if value['mode'] in STRICT_EXPORT_MODES and public_safety(files, path):
+        raise ValueError('Eksportas sustabdytas: S2 patikra rado failų turinio, modelio atsakymų arba asmeninių duomenų.')
     files['sha256.json'] = json.dumps({k: hashlib.sha256(v).hexdigest() for k, v in files.items()}, indent=2).encode()
     try:
         with destination.open('xb') as stream:

@@ -33,6 +33,12 @@ rehearsal-mode accounting (never reported as experiment results).
 model setup, run generation sessions through simulated or manual adapters,
 log every attempt with hashes only, and evaluate the two model controls;
 `src/cost_table.py` turns the checked log into the costs and failures tables.
+A finished rehearsal appears under Results as a checked record (comparisons
+recomputed against the plan, costs recounted from the log); its export is
+previewed first and blocked by the S2 check if it would carry file content,
+model texts, personal paths or e-mail addresses. `src/retention.py` removes a
+run's object files, variants and model texts once the retention period ends,
+keeping hashes, outcomes and costs (dry run by default).
 The demonstration uses inert text and explicitly simulated responses. It does
 not invoke antivirus software or YARA, execute samples, or run detection experiments.
 

@@ -411,6 +411,71 @@ and accounting figures are compared with the expectations frozen in the plan.
 `tests/test_rehearsal_run.py` runs the whole sequence with the fake VM and the
 real guest-side decision code on a fake Windows system.
 
+### C/C++ control recompilation (laboratory step 8)
+
+The operator prepares a toolchain snapshot (`Aegis-A-MSVC-x64` or
+`Aegis-F-MSVC-x64`: MSVC Build Tools installed offline, network and clipboard
+off); only these names and the managed `Aegis-(Inert|StateA|StateF)-<hex16>`
+names can be reverted. Before the first build the step copies the source into
+a new comparison folder together with its expectation (x64, identical
+outputs); the folder is published by renaming only after both are written.
+Both builds use that frozen copy, each from a fresh revert of the snapshot,
+and each request names the comparison. The guest action `build` checks the
+source hash, accepts only plain compiler and linker switches and a time limit
+of at most 270 s (the host waits 300 s for the guest program, so the outcome
+is always known and the VM is always restored; the step uses 240 s), requires
+exactly one ARM64-hosted x64 compiler (`vcvarsall arm64_amd64`) and refuses to
+start if the fixed build folder survived a restore. It reports the compiler
+version and hash, compiler path, toolset, SDK, linker hash, settings and the
+output's SHA-256 and PE machine.
+
+The verdict is recomputed from the frozen source and the two cycles whenever
+the step is shown: two different, finished cycles of this comparison, each
+fetched `.exe` re-hashed and its PE header read (AMD64), the restore after
+the first build proven at the second build's boot (same snapshot, after the
+first revert and before the second cycle began), every build
+condition equal (compiler, toolset, SDK, linker, compiler path, target,
+settings), then `functionality_card.check_control_build`. A stored result
+that differs from the recomputed one, a missing file, an interrupted
+comparison folder or an expectation without a valid time is shown as not
+confirmed and never blocks the other steps.
+Fixed settings: `/nologo /O2 /MT /W3 /GS /Brepro /Fecontrol.exe /link /Brepro
+/MACHINE:X64 /INCREMENTAL:NO`. Tests use a fake Build Tools folder and the
+fake VM: identical and different outputs, another SDK, an edited source copy,
+a repeated cycle, a missing output, a missing or misplaced restore proof,
+an invalid expectation time, an ARM64 header, an unrestored build
+folder, interrupted records, the time limits, unsafe settings, another
+compiler and snapshot names.
+
+### Results, export check (S2) and retention cleanup (S1)
+
+A finished rehearsal (`rehearsals/run-*/accounting.json`) is listed under
+Results only after `rehearsal_run.validated_result` checks it: every planned
+hash holds (or the file is recorded as removed under retention), the catalogue
+digests and run IDs of the report, series and series reports match, each
+stored comparison item equals the plan's expectation and its own `same` flag,
+and the recorded cost figures equal those recounted from the attempts log.
+A record that fails stays listed as unconfirmed with the concrete reason (E2).
+
+The export is previewed before anything is written: archive entries with size
+and SHA-256, and the S2 findings per entry (`FILE_CONTENT` for executable
+headers or binary data, `MODEL_EXCHANGE_TEXT` for any stored request or
+response text of the run, `PERSONAL_PATH` for macOS or Windows home-folder
+paths, also JSON-escaped, `EMAIL_ADDRESS`). For rehearsal runs any finding
+blocks the export. The rehearsal archive holds the checked summary, the file
+outcome table and the cost tables only.
+
+`src/retention.py` (dry run unless `--apply`) refuses a run that is unfinished
+or whose retention period has not ended. It removes the collection files,
+derived variants, control copies, model exchange texts, prepared simulated
+responses and rule-request packages; the list with sizes and SHA-256 is
+written to `retention.partial.json` before the first removal and renamed to
+`retention.json` at the end. Only recorded files whose hashes still match are
+removed, so an interrupted cleanup can be finished, and an interrupted run is
+never shown as valid. Tests check the dry run, the period, the kept record
+(comparison, costs, outcomes unchanged), the interrupted case and the S2
+blocking with leaked model text and home-folder paths.
+
 ## Generation log, model adapters and model controls (stage 6)
 
 `src/model_adapter.py` fixes the model setup before any attempt: model

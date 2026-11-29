@@ -9,6 +9,7 @@ shows the request and waits for "continue". Step results are read back from
 the cycle records on disk, so they survive restarts; each is compared with the
 outcome written down before the run.
 """
+from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path, PureWindowsPath
@@ -42,7 +43,28 @@ STEPS = (
     {"id": "functionality_control", "title": "Funkcionalumo kontrolė", "state": "F", "uac": True,
      "what": "Abi programos paleidžiamos su Process Monitor ir vertinamos pagal tą pačią kortelę.",
      "expected": "baseline – atitinka (PASS); variant – neatitinka dėl išvesties (FAIL: STDOUT)."},
+    {"id": "build_control", "title": "C/C++ kontrolinis perkompiliavimas", "state": "A·MSVC", "uac": False,
+     "what": "Ta pati nekenksminga C programa du kartus kompiliuojama x64 taikiniui su MSVC Build Tools, vienodais "
+             "nustatymais; prieš kiekvieną kompiliavimą atkuriama kopija Aegis-A-MSVC-x64.",
+     "expected": "Abu kartus x64 (AMD64) .exe; abiejų SHA-256 sutampa (IDENTICAL), nes naudojamas /Brepro."},
 )
+TOOLCHAIN_SNAPSHOT = "Aegis-A-MSVC-x64"
+# A harmless control program: it writes its input marker to a text file and to standard output.
+BUILD_SOURCE = """#define _CRT_SECURE_NO_WARNINGS
+#include <stdio.h>
+
+int main(int argc, char **argv)
+{
+    const char *marker = argc > 1 ? argv[1] : "AEGIS_CONTROL";
+    FILE *out = fopen("aegis-control-output.txt", "w");
+    if (out == NULL)
+        return 2;
+    fprintf(out, "AEGIS_OK:%s\\n", marker);
+    fclose(out);
+    printf("AEGIS_OK:%s\\n", marker);
+    return 0;
+}
+"""
 STEP_IDS = [step["id"] for step in STEPS]
 REHEARSAL = (
     {"id": "plan", "title": "Paruošti ir užfiksuoti planą", "state": "Mac", "uac": False,
@@ -84,7 +106,9 @@ def rehearsal_view(workspace, inputs=None):
     comparison = None
     if finished:
         comparison = rehearsal_run.read(run.root / "accounting.json").get("expected_comparison")
-    return {"run_id": run.run_id, "finished": finished, "phases": phases, "comparison": comparison}
+    return {"run_id": run.run_id, "finished": finished, "phases": phases, "comparison": comparison,
+            # The checked result (comparisons, costs, incomplete checks) is shown under Results.
+            "result_key": "rehearsals/" + run.run_id + "/accounting.json" if finished else None}
 
 
 def _phase_summary(run, phase):
@@ -252,7 +276,55 @@ def step_results(workspace):
                     continue
         report, error = _outcome(folder)
         results[step] = judge(step, folder, report, error, states)
+    build = build_result(root)
+    if build:
+        results["build_control"] = build
     return states, results
+
+
+def build_result(root):
+    """The latest control recompilation, its verdict recomputed from the two cycles and their files.
+
+    A comparison folder without a readable expectation, an unfinished one, or
+    one whose stored result differs from the recomputed one never counts as a
+    match, and none of them stops the other steps from being shown.
+    """
+    from vm_research_lab import rebuild_verdict
+    folders = sorted((root / "builds").glob("build-*")) if (root / "builds").is_dir() else []
+    if not folders:
+        return None
+
+    def written(folder):
+        """The expectation's time as an ISO text, or "" when it is missing or not a valid time."""
+        try:
+            moment = datetime.fromisoformat(_read(folder / "expected.json")["written_at_utc"])
+            # Compared in UTC, so differently written offsets still sort by time; a time without one is invalid.
+            return moment.astimezone(timezone.utc).isoformat() if moment.tzinfo else ""
+        except (OSError, ValueError, KeyError, TypeError):
+            return ""  # an incomplete folder sorts first; it is reported only if nothing else exists
+    folder = max(folders, key=lambda f: (written(f), f.name))
+    value = {"cycle": folder.name, "at": written(folder) or None, "ok": False, "details": None,
+             "summary": "Kompiliavimas nebaigtas", "restore": "PENDING"}
+    try:
+        expected = _read(folder / "expected.json")
+        if not (folder / "result.json").is_file():
+            return value
+        stored = _read(folder / "result.json")
+        recomputed = rebuild_verdict(root, folder, stored.get("cycles") or [])
+        if {k: stored.get(k) for k in recomputed} != recomputed:
+            raise ValueError("The stored result differs from the one recomputed from the cycles")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        value["summary"] = "Įrašo nepavyko patvirtinti: " + str(exc)[:200]
+        return value
+    hashes = [o["sha256"] for o in recomputed["outputs"]]
+    compiler = recomputed["conditions"]["compiler"]
+    value["summary"] = (str(recomputed["observed"]["reproducible"]) + " · " + str(recomputed["observed"]["machine"])
+                        + " · SHA-256 " + hashes[0][:12] + "… / " + hashes[1][:12] + "… · MSVC "
+                        + str(compiler["version"]) + " (toolset " + str(recomputed["conditions"]["toolset"]) + ")")
+    value["ok"] = recomputed["observed"] == expected["expected"]
+    value["restore"] = restore_status(root / "cycles" / recomputed["cycles"][-1])
+    value["details"] = {"sha256": hashes, "conditions": recomputed["conditions"]}
+    return value
 
 
 def judge(step, folder, report, error, states):
@@ -403,7 +475,9 @@ class ResearchSession:
         return [step for step, ready in (
             ("register_a", not a), ("eicar_realtime", bool(a)), ("av_control", bool(a and calibrated)),
             ("make_f", bool(a and not f)), ("eicar_custom", bool(f)), ("yara_control", bool(f)),
-            ("functionality_control", bool(f))) if ready]
+            ("functionality_control", bool(f)),
+            # The toolchain snapshot is the operator's own state; it needs only a connected session.
+            ("build_control", True)) if ready]
 
     def worker(self):
         while True:
@@ -451,6 +525,10 @@ class ResearchSession:
             self.lab.eicar_custom()
         elif step == "yara_control":
             self.lab.yara([(k, programs[k]["path"]) for k in ("baseline", "variant")], inputs["ruleset"])
+        elif step == "build_control":
+            source = _write_fixed(aegis.external_path(self.workspace) / "research-lab" / "inputs" / "control-build.c",
+                                  BUILD_SOURCE)
+            self.lab.control_rebuild(source, snapshot=TOOLCHAIN_SNAPSHOT)
         elif step == "functionality_control":
             self.lab.functionality(inputs["card"], [(k, programs[k]["path"], programs[k]["workdir"])
                                                     for k in ("baseline", "variant")])
