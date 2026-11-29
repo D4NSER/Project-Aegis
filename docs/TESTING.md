@@ -404,6 +404,25 @@ can be retried after the cause is fixed; a completed accounting is not redone.
 The final `accounting.json` is written whole under a temporary name and then
 renamed into place, and only a readable final report marks the phase complete.
 
+From 2026-11-29 (protocol `rehearsal-2026-11-29`) the model-control phase
+also runs the code control. By the operator's decision for the rehearsal it
+is built and run in the MSVC toolchain snapshot with real-time protection on;
+the plan and the control record name that snapshot and state A, since this
+differs from the method's state F. The plan freezes the harmless C original
+and its card. The original is built first. The simulated model then returns
+a restructuring that does not link (an undeclared function), and that
+failure goes back as compile errors: a guest build that does not compile is
+a result, not a laboratory fault, while a broken build environment still
+fails the cycle. The repaired source is built, and the original and the
+variant are run together under the card in the same snapshot (Process
+Monitor, so UAC). The control passes only if the original also meets the
+card. The attempts log records each turn's status (`COMPILE_FAIL`,
+`ACCEPTED`), and the frozen comparison now has eleven groups, including the
+code control's environment, builds and functionality. Retention also removes
+the C sources and built programs of the code control. A retry reuses completed
+model attempts and sets aside an interrupted build's files. Rehearsals with
+earlier frozen plans keep their original protocol version and comparison groups.
+
 `mode: rehearsal` applies all research-mode evidence checks (validated reports,
 named segments, freeze record and order) but requires synthetic functionality
 records and reports `experiment_results: false`. The run's recorded outcomes

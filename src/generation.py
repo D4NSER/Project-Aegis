@@ -71,43 +71,48 @@ def code_attempt(*, log, adapter, store, setup, templates, subject, candidate, o
     session = Session(log, adapter, store, setup, templates, task, subject, candidate, "code_variant")
     accepted = log.accepted_sha256s(subject)
     prompt = render(templates["code_variant"], {"original_source": original_source, "behaviour": behaviour})
-    kind = "initial"
+    kind, history = "initial", []
+
+    def finish(outcome, reasons, **artifacts):
+        # Each turn's status, so a repaired compile or functionality failure stays visible in the log.
+        return session.attempt.finish(outcome, reasons, turn_statuses=history + [outcome], **artifacts)
     while True:
         response = session.ask(prompt, kind)
         if response["refused"]:
-            return session.attempt.finish("REFUSED", ["MODEL_REFUSED"])
+            return finish("REFUSED", ["MODEL_REFUSED"])
         source = extract(response["text"])
         artifacts = {"source_sha256": sha(source), "normalized_source_sha256": sha(strip_c(source)),
                      "changed_lines": changed_lines(original_source, source), "binary_sha256": None,
                      "functionality": None}
         if strip_c(source) == strip_c(original_source):
-            return session.attempt.finish("DUPLICATE", ["SOURCE_SAME_AS_ORIGINAL"], **artifacts)
+            return finish("DUPLICATE", ["SOURCE_SAME_AS_ORIGINAL"], **artifacts)
         built = build(source)
         artifacts["binary_sha256"] = built.get("binary_sha256")
         if built["compiled"] is None:
-            return session.attempt.finish("FUNC_INCONCLUSIVE", ["BUILD_OUTCOME_NOT_RECORDED"], **artifacts)
+            return finish("FUNC_INCONCLUSIVE", ["BUILD_OUTCOME_NOT_RECORDED"], **artifacts)
         if built["compiled"] is False:
             if session.can_repair():
+                history.append("COMPILE_FAIL")
                 prompt, kind = session.repair_prompt("code_repair", {"compile_errors": built["errors"]}), "repair"
                 continue
-            return session.attempt.finish("COMPILE_FAIL", list(built["errors"])[:20], **artifacts)
+            return finish("COMPILE_FAIL", list(built["errors"])[:20], **artifacts)
         reason = duplicate_reason(variant_source=source, original_source=original_source,
                                   binary_sha256=built["binary_sha256"], original_sha256=original_sha256,
                                   accepted_sha256s=accepted)
         if reason:
-            return session.attempt.finish("DUPLICATE", [reason], **artifacts)
+            return finish("DUPLICATE", [reason], **artifacts)
         result = check(source, built)
         artifacts["functionality"] = result.get("record_id")
         if result["status"] == "PASS":
-            return session.attempt.finish("ACCEPTED", [], **artifacts)
+            return finish("ACCEPTED", [], **artifacts)
         if result["status"] == "FAIL":
             if session.can_repair():
+                history.append("FUNC_FAIL")
                 prompt = session.repair_prompt("code_repair", {"functionality_reasons": result["reasons"]})
                 kind = "repair"
                 continue
-            return session.attempt.finish("FUNC_FAIL", list(result["reasons"]), **artifacts)
-        return session.attempt.finish("FUNC_INCONCLUSIVE", list(result.get("reasons", [])) or [result["status"]],
-                                      **artifacts)
+            return finish("FUNC_FAIL", list(result["reasons"]), **artifacts)
+        return finish("FUNC_INCONCLUSIVE", list(result.get("reasons", [])) or [result["status"]], **artifacts)
 
 
 def rule_attempt(*, log, adapter, store, setup, templates, package, candidate, check_rule, decide, feedback):

@@ -70,9 +70,10 @@ REHEARSAL = (
     {"id": "plan", "title": "Paruošti ir užfiksuoti planą", "state": "Mac", "uac": False,
      "what": "Iš dviejų nekenksmingų programų sukuriami penki skirtingi failai, jų katalogas ir užfiksuotas grupių "
              "priskyrimas. Laukiami rezultatai įrašomi prieš bet kokią patikrą."},
-    {"id": "model_control", "title": "Modelio taisyklės kontrolė", "state": "F", "uac": False,
-     "what": "Imituotas modelis pagal užfiksuotą šabloną rašo taisyklę žymeklio programai; ji turi suveikti "
-             "programai ir nesuveikti kopijai su pakeistu žymekliu. Kodo kontrolė laukia kompiliatoriaus pasirinkimo."},
+    {"id": "model_control", "title": "Modelio kontrolės", "state": "F · A·MSVC", "uac": True,
+     "what": "Imituotas modelis pagal užfiksuotus šablonus rašo taisyklę žymeklio programai (būsena F) ir "
+             "pertvarko nekenksmingą C programą. Ji kompiliuojama x64 ir kartu su originalu tikrinama pagal kortelę "
+             "kopijoje Aegis-A-MSVC-x64 su įjungta apsauga (būsena A, autoriaus sprendimas)."},
     {"id": "functionality", "title": "Funkcionalumas", "state": "F", "uac": True,
      "what": "Originalai ir variantas paleidžiami su Process Monitor pagal bendrą kortelę; iš įrašų sudaromas manifestas."},
     {"id": "calibration_av", "title": "Kalibravimo AV patikros", "state": "A", "uac": True,

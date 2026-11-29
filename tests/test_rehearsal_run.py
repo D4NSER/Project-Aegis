@@ -70,6 +70,26 @@ class FakeYara(Clock):
         return {"exit_code": 0, "stdout": (name + " " + target + "\n") if hit else "", "stderr": ""}
 
 
+def built_program(source):
+    """A fake x64 build: a PE stand-in whose bytes follow the source; nothing is compiled."""
+    header = bytearray(0x80)
+    header[0:2] = b"MZ"
+    struct.pack_into("<I", header, 0x3C, 0x40)
+    header[0x40:0x44] = b"PE\0\0"
+    struct.pack_into("<H", header, 0x44, 0x8664)
+    return bytes(header) + b"AEGIS_CODE_CONTROL" + hashlib.sha256(source).digest()
+
+
+class FakeCodeLab(FakeMonitorLab):
+    """Runs the code control's programs as the C source says: marker file and AEGIS_CODE_CONTROL output."""
+
+    def launch(self, arguments, timeout):
+        result = super().launch(arguments, timeout)
+        if b"AEGIS_CODE_CONTROL" in Path(arguments[0]).read_bytes() and self.behave:
+            result["stdout"] = "AEGIS_CODE_CONTROL:" + arguments[2] + "\n"
+        return result
+
+
 class RehearsalTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -83,7 +103,8 @@ class RehearsalTests(unittest.TestCase):
             programs[name] = {"path": str(path), "workdir": "C:\\Lab\\AegisLabKit-x\\work-" + OLD + "\\runs\\" + name}
         self.inputs = {"snapshot": SNAPSHOT, "tools": TOOLS, "programs": programs}
         self.state = STATE_A
-        self.vm = FakeVM([SNAPSHOT], self.answer)
+        self.vm = FakeVM([SNAPSHOT, rehearsal_run.CODE_ENVIRONMENT["snapshot"]], self.answer)
+        self.builds = []
         self.guest = base / "guest"
         self.guest.mkdir()
         self.lab = vm_research_lab.ResearchLab(self.vm, self.panel, username="AegisLab", credential="x",
@@ -129,6 +150,24 @@ class RehearsalTests(unittest.TestCase):
             return {**grs.yara_check(FakeYara(STATE_F), files, yara=yara, yara_sha256=request["yara_sha256"],
                                      ruleset=ruleset, ruleset_sha256=request["ruleset_sha256"],
                                      run_id=request["run_id"]), **code}
+        if action == "build":
+            source = self.vm.fs[key(kit + "\\" + request["source"].replace("/", "\\"))]
+            folder = kit.rsplit("\\", 1)[0] + r"\AegisBuild\control"
+            self.builds.append(request["source_sha256"])
+            report = {"kind": "control_build", "run_id": request["run_id"], "source_sha256": request["source_sha256"],
+                      "settings": request["settings"], "host_target": request["host_target"], "toolset": "14.44.35207",
+                      "sdk_version": "10.0.26100.0", "linker_sha256": "f" * 64, "compiler_path": "cl.exe",
+                      "compiler": {"name": "MSVC cl.exe (HostARM64, x64 target)", "version": "19.44.35230",
+                                   "sha256": "e" * 64}}
+            if b"write_markers" in source:  # the link step cannot resolve the undeclared function
+                return {**report, "exit_code": 2, "compiled": False, "output": None,
+                        "errors": ["control.obj : error LNK2019: unresolved external symbol write_markers"]}
+            vm.mkdir(folder)
+            output = built_program(source)
+            vm.fs[key(folder + r"\control.exe")] = output
+            return {**report, "exit_code": 0, "compiled": True, "errors": [],
+                    "output": {"path": folder + r"\control.exe", "sha256": hashlib.sha256(output).hexdigest(),
+                               "bytes": len(output), "machine": "AMD64"}}
         if action == "functionality":
             procmon = self.guest / "Procmon64a.exe"
             procmon.write_bytes(b"inert procmon stand-in")
@@ -138,7 +177,7 @@ class RehearsalTests(unittest.TestCase):
             for f in request["files"]:
                 local = self.local(kit, f["path"], f["sample_id"] + ".exe")
                 runs.append({**f, "path": str(local), "workdir": str(folder / "runs" / f["sample_id"])})
-            report = lab.functionality(FakeMonitorLab([STATE_F]), request["card"], runs, procmon=procmon,
+            report = lab.functionality(FakeCodeLab([STATE_F]), request["card"], runs, procmon=procmon,
                                        procmon_sha256=lab.sha256(procmon), work=folder)
             vm.fs[key(kit + "\\work\\" + report["csv"])] = (folder / report["csv"]).read_bytes()
             return {**report, "run_id": request["run_id"]}
@@ -169,11 +208,23 @@ class RehearsalTests(unittest.TestCase):
             checked |= {report["sample_id"]} if report["kind"] == "av_check" else {f["sample_id"] for f in report["files"]}
         self.assertEqual(checked, {"C1", "CB1", "E1", "E1-v1", "EB1"})
         control = json.loads((self.run.root / "model-control.json").read_text())
+        # The code control (operator decision): built and run in the toolchain snapshot, recorded as state A.
         self.assertEqual((control["rule"]["passed"], control["code"]["outcome"], control["model_ready"]),
-                         (True, "NOT_RUN_TOOLCHAIN_NOT_CHOSEN", False))
+                         (True, "ACCEPTED", True))
+        self.assertEqual(control["code"]["environment"], rehearsal_run.CODE_ENVIRONMENT)
+        builds = control["code_checks"]["builds"]
+        self.assertEqual(sorted(builds), ["original", "variant-1", "variant-2"])
+        self.assertEqual((builds["variant-1"]["compiled"], builds["variant-1"]["errors"][0][:20]),
+                         (False, "control.obj : error "))
+        self.assertTrue(builds["variant-2"]["compiled"] and builds["variant-2"]["sha256"] != builds["original"]["sha256"])
+        self.assertEqual(control["code_checks"]["functionality"]["original"], "PASS")
+        plan = json.loads((self.run.root / "plan.json").read_text())
+        self.assertEqual(plan["code_control_environment"]["state"], "A")
+        self.assertIn("plan/code-original.c", plan["hashes"])
         records = rehearsal_run.generation_log.GenerationLog(self.run.root / "model" / "log", create=False).records()
         self.assertEqual([(r["task"], r["outcome"], r["repairs"], r["artifacts"]["turn_statuses"]) for r in records],
                          [("rule_control", "ACCEPTED", 1, ["REJECTED_CHANGED_COPY_MATCH", "ACCEPTED"]),
+                          ("code_control", "ACCEPTED", 1, ["COMPILE_FAIL", "ACCEPTED"]),
                           ("rule", "ACCEPTED", 1, ["REJECTED_FEATURE_NOT_IN_DESCRIPTION", "ACCEPTED"])])
         self.assertEqual(sorted(p.name for p in (self.run.root / "tables").iterdir()),
                          ["costs.csv", "costs.tex", "generation.csv", "incomplete_checks.csv"])
@@ -248,6 +299,58 @@ class RehearsalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "frozen plan changed"):
             self.run.model_control(self.lab)
 
+    def test_a_previous_plan_can_finish_with_its_original_expectations(self):
+        self.run.prepare_plan()
+        plan_path, expected_path = (self.run.root / name for name in ("plan.json", "expected.json"))
+        plan, expected = (json.loads(path.read_text()) for path in (plan_path, expected_path))
+        expected.pop("code_control")
+        expected["model_control"]["code"] = "NOT_RUN_TOOLCHAIN_NOT_CHOSEN"
+        expected["costs"].pop("code_control")
+        expected_path.write_text(json.dumps(expected))
+        plan["hashes"]["expected.json"] = rehearsal_run.aegis.digest(expected_path)
+        plan.pop("code_control_environment")
+        plan["protocol_version"] = "rehearsal-2026-11-28"
+        plan_path.write_text(json.dumps(plan))
+        for phase, args in (("model_control", (self.lab,)), ("functionality", (self.lab,)),
+                            ("calibration_av", (self.lab, 10)), ("rules", (self.lab,)),
+                            ("final_av", (self.lab, 10)), ("final_yara", (self.lab,))):
+            getattr(self.run, phase)(*args)
+        result, comparison = self.run.accounting()
+        self.assertEqual(result["protocol_version"], "rehearsal-2026-11-28")
+        self.assertEqual(len(comparison), 10)
+        self.assertTrue(all(item["same"] for item in comparison.values()))
+        self.assertEqual(self.builds, [])
+
+    def test_model_control_resumes_after_a_build_or_summary_failure(self):
+        self.run.prepare_plan()
+        original_build, publish = self.lab.build, self.run._publish
+
+        def failing_build(*args, **kwargs):
+            if len(self.builds) == 1:
+                raise OSError("build transport stopped")
+            return original_build(*args, **kwargs)
+
+        def failing_publish(*args):
+            raise OSError("summary write stopped")
+
+        self.lab.build = failing_build
+        with self.assertRaisesRegex(OSError, "build transport stopped"):
+            self.run.model_control(self.lab)
+        self.assertFalse(self.run.done("model_control"))
+        self.lab.build = original_build
+        self.run._publish = failing_publish
+        with self.assertRaisesRegex(OSError, "summary write stopped"):
+            self.run.model_control(self.lab)
+        self.assertFalse(self.run.done("model_control"))
+        self.run._publish = publish
+        rule, code = self.run.model_control(self.lab)
+        self.assertTrue(rule["passed"] and code["passed"])
+        self.assertEqual(len(self.builds), 4)
+        self.assertEqual(len(list((self.run.root / "control").glob("code-attempt-*"))), 1)
+        self.assertEqual(len(list((self.run.root / "control").glob("rule-control-*"))), 2)
+        records = self.run.model()["log"].records()
+        self.assertEqual([r["task"] for r in records], ["rule_control", "code_control"])
+
     def test_accounting_can_be_retried_after_a_stop(self):
         self.whole_run_until_reports()
         log = self.run.root / "model" / "log"
@@ -310,7 +413,7 @@ class RehearsalTests(unittest.TestCase):
         value = control_panel.validated_result(path, self.panel)
         self.assertEqual((value["mode"], value["run_id"], value["experiment_results"]),
                          ("rehearsal_run", self.run.run_id, False))
-        self.assertEqual(len(value["comparison"]), 10)
+        self.assertEqual(len(value["comparison"]), 11)
         self.assertTrue(all(value["comparison"].values()))
         self.assertEqual(value["series_reports"], 6)
         self.assertEqual((value["costs"]["rule"]["attempts"], value["costs"]["rule"]["repairs"]), (1, 1))
@@ -318,7 +421,7 @@ class RehearsalTests(unittest.TestCase):
         self.assertEqual(sorted(f["id"] for f in value["files"]), ["C1", "CB1", "E1", "E1-v1", "EB1"])
         self.assertIsNone(value["retention"])
         summary = control_panel.result_summary(path, self.panel)
-        self.assertEqual((summary["title"], summary["state"]), ("Bendras bandymas (repeticija)", "10 iš 10 sutampa"))
+        self.assertEqual((summary["title"], summary["state"]), ("Bendras bandymas (repeticija)", "11 iš 11 sutampa"))
 
     def test_an_edited_run_record_is_listed_with_its_reason(self):
         import control_panel
@@ -404,11 +507,12 @@ class RehearsalTests(unittest.TestCase):
         exchanges = {"model/exchanges/" + p.parent.name + "/" + p.name
                      for p in (self.run.root / "model" / "exchanges").glob("*/*.txt")}
         controls = {"control/" + p.parent.name + "/" + p.name for p in (self.run.root / "control").glob("*/*.bin")}
-        self.assertEqual(len(exchanges), 8)
+        self.assertEqual(len(exchanges), 12)
         self.assertEqual(len(controls), 4)
+        code = {"control/code/" + n for n in ("original.exe", "variant-1.c", "variant-2.c", "variant-2.exe")}
         self.assertEqual(names, {"collection:files/" + s + ".bin" for s in ("C1", "CB1", "E1", "EB1")}
                          | {"derived/E1-v1.bin", "rules/package-C1.json", "plan/control-marker.bin",
-                            "plan/model-responses.json"} | exchanges | controls)
+                            "plan/model-responses.json", "plan/code-original.c"} | exchanges | controls | code)
         kept = [self.run.root / n for n in ("plan.json", "accounting.json", "series.json", "rules/freeze/frozen.yar",
                                             "tables/costs.csv", "reports/06-yara.json")]
         record = retention.cleanup(self.panel, self.run.run_id, retention_days=30, apply=True, now=later)

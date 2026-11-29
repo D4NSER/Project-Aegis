@@ -5,7 +5,8 @@ the objects, their variants and the model records that reproduce their
 content. For one rehearsal or research run folder this removes:
 
 * the collection's object files and the derived variant files;
-* the planned copies of control programs and the files written for checks;
+* the planned copies of control programs and the files written for checks,
+  the code control's original source, model-written sources and built programs;
 * the model exchange texts (requests and responses), the prepared responses
   of a simulated model, and the rule-request packages, whose descriptions are
   strings taken from file content.
@@ -41,13 +42,15 @@ def candidates(panel, run_id):
     for folder, pattern, prefix in ((collection / "files", "*", "collection:files/"),
                                     (root / "derived", "*.bin", "derived/"),
                                     (root / "control", "*/*.bin", "control/"),
+                                    (root / "control", "code*/*.exe", "control/"),
+                                    (root / "control", "code*/*.c", "control/"),
                                     (root / "model" / "exchanges", "*/*.txt", "model/exchanges/"),
                                     (root / "rules", "package-*.json", "rules/")):
         for path in sorted(folder.glob(pattern)) if folder.is_dir() else []:
             if path.is_file() and not path.is_symlink():
                 found.append((prefix + path.relative_to(folder).as_posix(), path))
     # The planned control copy, and the prepared (simulated) model responses, which hold rule text.
-    for name in ("plan/control-marker.bin", "plan/model-responses.json"):
+    for name in ("plan/control-marker.bin", "plan/model-responses.json", "plan/code-original.c"):
         if (root / name).is_file() and not (root / name).is_symlink():
             found.append((name, root / name))
     return root, found

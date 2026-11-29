@@ -102,13 +102,31 @@ def restore_verified(cycle):
                for path in sorted(Path(cycle).glob("restored*.json")))
 
 
-def check_build_cycle(cycle, report, request):
-    """One build cycle's report against its request and the fetched file's own bytes."""
+def check_build_cycle(cycle, report, request, *, compiled_only=True):
+    """One build cycle's report against its request and the fetched file's own bytes.
+
+    A source that did not compile is a valid answer (no output, the compiler's
+    errors) unless `compiled_only` asks for a built file.
+    """
     output = report.get("output") or {}
+    # Reports written before failed builds were returned carry no `compiled`: they were built files.
+    compiled = report.get("compiled", True if report.get("exit_code") == 0 and report.get("output") else None)
+    exit_code = report.get("exit_code")
     if (report.get("kind") != "control_build" or report.get("source_sha256") != request["source_sha256"]
-            or report.get("settings") != request["settings"] or report.get("exit_code") != 0
-            or report.get("host_target") != request["host_target"]
+            or report.get("settings") != request["settings"] or report.get("host_target") != request["host_target"]
+            or type(compiled) is not bool or type(exit_code) is not int
             or not aegis.SHA256.fullmatch(str((report.get("compiler") or {}).get("sha256")))):
+        raise ValueError("The build report does not match the request")
+    if compiled is False:
+        errors = report.get("errors")
+        if (exit_code == 0 or report.get("output") is not None or (Path(cycle) / "control.exe").exists()
+                or not isinstance(errors, list) or not errors
+                or not all(isinstance(error, str) and error.strip() for error in errors)):
+            raise ValueError("A failed build must report its errors and no output")
+        if compiled_only:
+            raise ValueError("The source did not compile: " + "; ".join(errors)[:300])
+        return
+    if exit_code != 0:
         raise ValueError("The build report does not match the request")
     fetched = Path(cycle) / "control.exe"
     if not fetched.is_file() or fetched.is_symlink() or digest(fetched) != output.get("sha256"):
@@ -553,23 +571,33 @@ class ResearchLab:
         return self.cycle("yara", request, files, check=check)
 
     # --- control recompilation ----------------------------------------------------
-    def build(self, source, *, snapshot, rebuild_id, source_sha256):
-        """One x64 build of the frozen source copy in the toolchain snapshot; the output comes back to the Mac."""
+    def build(self, source, *, snapshot, source_sha256, rebuild_id=None, run_id=None, compiled_only=True):
+        """One x64 build of a frozen source copy in the toolchain snapshot; the output comes back to the Mac.
+
+        `rebuild_id` ties the cycle to a control recompilation, `run_id` to a
+        rehearsal run. With `compiled_only=False` a compile failure is returned
+        as a result (for a model's repair) instead of failing the cycle.
+        """
         source = aegis.external_path(source)
         if source.is_symlink() or not source.is_file() or digest(source) != source_sha256:
             raise ValueError("The frozen source copy changed after the expectation was written")
         request = {"kind": "control_build", "rebuild_id": rebuild_id, "source": "files/control.c",
                    "source_sha256": source_sha256, "build_tools": BUILD_TOOLS, "host_target": "arm64_amd64",
                    "settings": BUILD_SETTINGS, "timeout_seconds": BUILD_GUEST_SECONDS}
+        if run_id:
+            request["run_id"] = run_id
 
         def fetch(cycle, kit, report):
+            if report.get("compiled") is False:
+                return
             expected = PureWindowsPath(kit).parent / "AegisBuild" / "control" / "control.exe"
             if str((report.get("output") or {}).get("path", "")).casefold() != str(expected).casefold():
                 raise ValueError("The build output is not in the fixed build folder")
             self.connection.copy_from(str(expected), cycle / "control.exe")
 
         return self.cycle("build", request, {"files/control.c": source}, state="A", snapshot=snapshot,
-                          fetch=fetch, check=lambda cycle, report: check_build_cycle(cycle, report, request))
+                          fetch=fetch, check=lambda cycle, report: check_build_cycle(
+                              cycle, report, request, compiled_only=compiled_only))
 
     def control_rebuild(self, source, *, snapshot):
         """Build the same source twice, each from a fresh restore, and compare the two outputs.
@@ -662,8 +690,11 @@ class ResearchLab:
                 raise ValueError("Candidate results do not belong to this rule text")
         return self.cycle("candidate", request, self._request_files(request, sources), check=check)
 
-    def functionality(self, card_path, runs):
-        """`runs`: [(sample_id, host path, guest work directory)] judged by one card."""
+    def functionality(self, card_path, runs, *, snapshot=None, state=None):
+        """`runs`: [(sample_id, host path, guest work directory)] judged by one card.
+
+        By default in state F; a named snapshot and its state can be given
+        (the code control runs in the toolchain snapshot, state A)."""
         card = json.loads(aegis.external_path(card_path).read_text(encoding="utf-8"))
         card_hash = functionality_card.card_sha256(card)
         if not runs:
@@ -685,7 +716,7 @@ class ResearchLab:
                     raise ValueError("Process Monitor export changed in transport")
 
         results = []
-        cycle, _ = self.cycle("functionality", request, files, fetch=fetch,
+        cycle, _ = self.cycle("functionality", request, files, state=state, snapshot=snapshot, fetch=fetch,
                               check=lambda folder, report: results.extend(self.evaluate(folder, card, items, report)))
         return cycle, results
 

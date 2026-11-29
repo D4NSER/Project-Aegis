@@ -442,11 +442,21 @@ def control_build(system, request, root):
                           "version": banner.group(1) if banner else "", "sha256": sha256(compiler)},
              "linker_sha256": sha256(compiler.with_name("link.exe")) if compiler.with_name("link.exe").is_file()
              else None, "log": read("build.log")[-4000:], "output": None, "finished_at_utc": system.now()}
-    if answer["exit_code"] != 0 or not output.is_file():
-        raise ValueError("The build failed (exit code " + str(answer["exit_code"]) + "): " + value["log"][-600:])
+    if answer["exit_code"] in (90, 91):
+        raise ValueError("The build environment could not be prepared (exit code " + str(answer["exit_code"]) + ")")
     if (value["compiler_used"] or "").casefold() != str(compiler).casefold() or not banner \
             or banner.group(2) != "x64":
         raise ValueError("The build did not use the ARM64-hosted x64 compiler: " + str(value["compiler_used"]))
+    if answer["exit_code"] != 0:
+        # A source that does not compile is an answer, not a laboratory fault: its errors go back to the model.
+        errors = [line.strip() for line in value["log"].splitlines() if re.search(r"\b(error|fatal error) [A-Z]+\d+", line)]
+        if not errors:
+            raise ValueError("MSVC failed without a compiler or linker diagnostic")
+        value.update(compiled=False, errors=[e[-300:] for e in errors[:20]])
+        return value
+    if not output.is_file():
+        raise ValueError("MSVC reported success without producing the executable")
+    value.update(compiled=True, errors=[])
     value["output"] = {"path": str(output), "sha256": sha256(output), "bytes": output.stat().st_size,
                        "machine": pe_machine(output)}
     return value

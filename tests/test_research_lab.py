@@ -731,6 +731,36 @@ class GuestBuildTests(unittest.TestCase):
         self.assertIn("cl /nologo /O2 /MT /W3 /GS /Brepro /Fecontrol.exe control.c /link /Brepro /MACHINE:X64 "
                       "/INCREMENTAL:NO", script)
 
+    def test_a_source_that_does_not_compile_is_an_answer_with_its_errors(self):
+        def failing(arguments, timeout):
+            answer = self.cmd(arguments, timeout)
+            (self.root.parent / "AegisBuild" / "control" / "control.exe").unlink()
+            (self.root.parent / "AegisBuild" / "build.log").write_text(
+                "control.c\ncontrol.c(21): warning C4013: 'write_markers' undefined\n"
+                "control.obj : error LNK2019: unresolved external symbol write_markers\n"
+                "control.exe : fatal error LNK1120: 1 unresolved externals\n")
+            return {**answer, "exit_code": 2}
+        report = lab.control_build(FakeSystem([STATE_A], run=failing), self.request(), self.root)
+        self.assertEqual((report["compiled"], report["output"]), (False, None))
+        self.assertEqual(len(report["errors"]), 2)
+        self.assertIn("LNK2019", report["errors"][0])
+        # A broken build environment is not a compile result: it still fails the cycle.
+        other = Path(self.temp.name) / "Other" / ("AegisResearch-" + "d" * 32)
+        (other / "files").mkdir(parents=True)
+        (other / "files" / "control.c").write_bytes((self.root / "files" / "control.c").read_bytes())
+        with self.assertRaisesRegex(ValueError, "environment could not be prepared"):
+            lab.control_build(FakeSystem([STATE_A], run=lambda a, t: {"exit_code": 90, "stdout": "", "stderr": ""}),
+                              self.request(), other)
+
+    def test_a_failed_build_without_a_diagnostic_is_a_lab_error(self):
+        def interrupted(arguments, timeout):
+            answer = self.cmd(arguments, timeout)
+            (self.root.parent / "AegisBuild" / "build.log").write_text("The process stopped unexpectedly\n")
+            return {**answer, "exit_code": 2}
+
+        with self.assertRaisesRegex(ValueError, "without a compiler or linker diagnostic"):
+            lab.control_build(FakeSystem([STATE_A], run=interrupted), self.request(), self.root)
+
     def test_a_build_folder_left_from_an_earlier_cycle_stops_the_build(self):
         lab.control_build(FakeSystem([STATE_A], run=self.cmd), self.request(), self.root)
         with self.assertRaisesRegex(ValueError, "earlier cycle"):
@@ -784,6 +814,7 @@ class HostBuildTests(unittest.TestCase):
         vm.fs[key(folder + r"\control.exe")] = output
         return {"kind": "control_build", "run_id": request["run_id"], "source_sha256": request["source_sha256"],
                 "settings": request["settings"], "host_target": request["host_target"], "exit_code": 0,
+                "compiled": True, "errors": [],
                 "toolset": "14.44.35207", "sdk_version": self.sdks.pop(0), "linker_sha256": "f" * 64,
                 "compiler_path": r"C:\BuildTools\VC\Tools\MSVC\14.44.35207\bin\HostARM64\x64\cl.exe",
                 "compiler": {"name": "MSVC cl.exe (HostARM64, x64 target)", "version": "19.44.35230",
@@ -891,6 +922,24 @@ class HostBuildTests(unittest.TestCase):
         states, results = research_session.step_results(self.workspace)
         self.assertEqual(results["build_control"]["cycle"], folder.name)  # the valid comparison is the latest
         self.assertTrue(results["build_control"]["ok"])
+
+    def test_a_compile_failure_is_returned_only_when_asked_for(self):
+        original = self.answer
+
+        def failing(*args):
+            report = original(*args)
+            return {**report, "exit_code": 2, "compiled": False, "output": None, "errors": ["error LNK2019: x"]}
+        self.vm.guest = failing
+        self.outputs, self.sdks, self.machines = [x64_program()] * 4, ["10.0.26100.0"] * 4, ["AMD64"] * 4
+        import hashlib
+        source_sha = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        cycle, report = self.lab.build(self.source, snapshot=TOOLCHAIN, source_sha256=source_sha, compiled_only=False)
+        self.assertEqual((report["compiled"], report["errors"]), (False, ["error LNK2019: x"]))
+        self.assertFalse((cycle / "control.exe").exists())
+        with self.assertRaisesRegex(ValueError, "did not compile"):
+            self.lab.build(self.source, snapshot=TOOLCHAIN, source_sha256=source_sha)
+        with self.assertRaisesRegex(ValueError, "did not compile"):
+            self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
 
     def test_the_file_header_decides_the_target(self):
         arm = bytearray(x64_program())
