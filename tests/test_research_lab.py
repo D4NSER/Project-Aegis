@@ -930,3 +930,55 @@ class HostBuildTests(unittest.TestCase):
         for name in ("Snapshot", "Aegis-A-MSVC-arm64", "Aegis-A-MSVC-x64 ", "Aegis-B-MSVC-x64"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 vm_research_lab.snapshot_name(name)
+
+
+class AutomaticStartTests(unittest.TestCase):
+    """The encrypted VM is started by opening it in Fusion; the operator is asked only if that fails."""
+
+    class Fusion(FakeVM):
+        def reopen(self):  # the VM is on only once something started it
+            return self.state()
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.temp.name) / "panel"
+        self.workspace.mkdir()
+        self.vm = self.Fusion([TOOLCHAIN], lambda *a: {})
+        self.vm.manual_boot = True
+        self.prompts, self.opened = [], []
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def lab(self, start_vm):
+        return vm_research_lab.ResearchLab(self.vm, self.workspace, username="AegisLab", credential="x", tools=TOOLS,
+                                           prompt=self.operator, progress=lambda m: None, poll_seconds=0,
+                                           wait_limit=5, start_vm=start_vm, boot_wait_seconds=0.05)
+
+    def operator(self, message):
+        self.prompts.append(message)
+        self.vm.on = True
+
+    def test_opening_the_vm_in_fusion_starts_it_without_the_operator(self):
+        def start():
+            self.opened.append(True)
+            self.vm.on = True
+        self.lab(start).boot(TOOLCHAIN)
+        self.assertEqual((self.opened, self.prompts), ([True], []))
+        self.assertTrue(self.vm.on)
+        self.assertLess(self.vm.calls.index("revert:" + TOOLCHAIN), self.vm.calls.index("login"))
+
+    def test_the_operator_is_asked_when_fusion_does_not_start_it(self):
+        for start in (lambda: self.opened.append(True), None):
+            with self.subTest(automatic=start is not None):
+                self.prompts.clear()
+                self.vm.on = False
+                self.lab(start).boot(TOOLCHAIN)
+                self.assertEqual(len(self.prompts), 1)
+                self.assertIn("Fusion", self.prompts[0])
+
+    def test_an_unopenable_bundle_falls_back_to_the_operator(self):
+        def broken():
+            raise ValueError("The VM bundle is not available")
+        self.lab(broken).boot(TOOLCHAIN)
+        self.assertEqual(len(self.prompts), 1)

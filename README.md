@@ -39,6 +39,9 @@ previewed first and blocked by the S2 check if it would carry file content,
 model texts, personal paths or e-mail addresses. `src/retention.py` removes a
 run's object files, variants and model texts once the retention period ends,
 keeping hashes, outcomes and costs (dry run by default).
+Laboratory passwords can optionally be kept in the macOS Keychain, and the
+encrypted VM is started by opening it in Fusion, so non-elevated controls run
+without manual steps after a one-time setup.
 The demonstration uses inert text and explicitly simulated responses. It does
 not invoke antivirus software or YARA, execute samples, or run detection experiments.
 

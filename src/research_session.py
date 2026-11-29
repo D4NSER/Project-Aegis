@@ -504,8 +504,17 @@ class ResearchSession:
         inputs = lab_inputs(self.workspace)
         connection = self.connect_vm(vm_credential)
         self.lab = ResearchLab(connection, self.workspace, username=self.config.get("guest_username", "AegisLab"),
-                               credential=lab_credential, tools=inputs["tools"], prompt=self.ask, progress=self.log)
+                               credential=lab_credential, tools=inputs["tools"], prompt=self.ask, progress=self.log,
+                               start_vm=self.start_vm)
         self.log("Prisijungta. Pasirink žingsnį.")
+
+    def start_vm(self):
+        """Open the configured VM bundle in Fusion (the only start route for this encrypted VM)."""
+        bundle = self.config.get("vm_bundle")
+        if not bundle or Path(bundle).suffix != ".vmwarevm" or not Path(bundle).is_dir():
+            raise ValueError("The VM bundle is not available")
+        import control_panel
+        control_panel.open_path(bundle)
 
     def run_step(self, step):
         inputs = lab_inputs(self.workspace)

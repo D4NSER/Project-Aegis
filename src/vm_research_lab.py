@@ -191,7 +191,7 @@ def read_json(path, limit=REPORT_LIMIT):
 
 class ResearchLab:
     def __init__(self, connection, workspace, *, username, credential, tools, prompt=input,
-                 progress=print, poll_seconds=3, wait_limit=1200):
+                 progress=print, poll_seconds=3, wait_limit=1200, start_vm=None, boot_wait_seconds=180):
         self.connection = connection
         self.workspace = aegis.external_path(workspace)
         self.root = self.workspace / "research-lab"
@@ -205,6 +205,8 @@ class ResearchLab:
         self.tools = {**tools, "guest_root": str(guest_path(tools["guest_root"]))}
         self.prompt, self.progress = prompt, progress
         self.poll_seconds, self.wait_limit = poll_seconds, wait_limit
+        # Fusion cannot power on this encrypted VM through VIX; opening its bundle in Fusion starts it.
+        self.start_vm, self.boot_wait_seconds = start_vm, boot_wait_seconds
         self.source = Path(__file__).resolve().parent
         self.python = None
         self.booted = None
@@ -241,16 +243,36 @@ class ResearchLab:
         try:
             self.connection.power_on()
         except ManualBootRequired:
-            while True:
-                self.prompt("Paleisk VM Fusion lange ir spausk Enter… ")
-                if self.connection.reopen()["powered_on"]:
-                    break
+            if not self.start_in_fusion():
+                while True:
+                    self.prompt("Paleisk VM Fusion lange ir spausk Enter… ")
+                    if self.connection.reopen()["powered_on"]:
+                        break
         self.connection.wait_tools()
         if desktop:
             self.prompt("Fusion lange prisijunk prie AegisLab darbalaukio ir spausk Enter… ")
         self.login()
         self.booted = snapshot
         self.verify_restores()
+
+    def start_in_fusion(self):
+        """Open the VM in Fusion and wait for it to power on; False leaves the start to the operator."""
+        if self.start_vm is None:
+            return False
+        self.progress("VM paleidžiama per Fusion…")
+        try:
+            self.start_vm()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            self.progress("Fusion nepaleido VM automatiškai: " + str(exc)[:200])
+            return False
+        deadline = time.monotonic() + self.boot_wait_seconds
+        while True:
+            if self.connection.reopen()["powered_on"]:
+                return True
+            if time.monotonic() >= deadline:
+                self.progress("VM per " + str(self.boot_wait_seconds) + " s neįsijungė.")
+                return False
+            time.sleep(self.poll_seconds)
 
     def login(self):
         self.connection.login(self.username, self.credential)

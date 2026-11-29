@@ -204,6 +204,23 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.allowed(), ["register_a", "build_control"])
 
 
+class FusionStartTests(unittest.TestCase):
+    def test_only_the_configured_vm_bundle_is_opened(self):
+        from unittest import mock
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            bundle = base / "Lab.vmwarevm"
+            bundle.mkdir()
+            for config in ({}, {"vm_bundle": str(base / "missing.vmwarevm")}, {"vm_bundle": str(base)}):
+                session = research_session.ResearchSession(base / "panel", config)
+                with self.subTest(config=config), self.assertRaisesRegex(ValueError, "bundle is not available"):
+                    session.start_vm()
+            session = research_session.ResearchSession(base / "panel", {"vm_bundle": str(bundle)})
+            with mock.patch("control_panel.open_path") as opened:
+                session.start_vm()
+            opened.assert_called_once_with(str(bundle))
+
 class OutcomeTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

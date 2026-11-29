@@ -7,6 +7,9 @@ const modes={inert_text_control:'Mac kontrolė',catalog_hash_check:'Failų maiš
 const labTasks={cycle:['Patikrinti eigą ir atkūrimą','Trys kontroliniai tekstai, ataskaita ir švari VM.'],scan:['Patikrinti YARA ir Defender','Nekenksmingų tekstų skenavimas. Gali reikėti Windows patvirtinimo.'],transfer:['Perduoti pasirinktą planą','Tik baitų ir maišų patikra. Perduoti failai nevykdomi.'],status:['Atnaujinti Windows būseną','Gauti naują laboratorijos atsakymą.'],restore:['Užbaigti atkūrimą','Tęsti jau išsaugoto rezultato atkūrimą.'],continue_boot:['Tęsti po Fusion paleidimo','Patikrinti paleistą Windows ir tęsti išsaugotą etapą.'],scanner_poll:['Gauti skenerių rezultatą','Užbaigti laukiančią kontrolę.'],scanner_defer:['Atidėti Defender ir atkurti','Užregistruoti atidėjimą ir grąžinti švarią VM.'],lab_prepare:['Paruošti ARM įrankius','Patikrinti ir paruošti laboratorijos įrankius.'],lab_start:['Paleisti PE repeticiją','Tik dvi paruoštos nepavojingos programos.'],lab_poll:['Gauti PE repeticijos rezultatą','Pasiimti jau paruoštos kontrolės atsakymą.'],lab_defer:['Atidėti repeticiją ir atkurti','Išsaugoti atidėjimą ir atkurti VM.']};
 
 function rpc(op,args={}){return new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});window.webkit.messageHandlers.aegis.postMessage({id,op,args});});}
+function native(kind,extra={}){return new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});window.webkit.messageHandlers.aegis.postMessage({...extra,id,native:kind});});}
+function keychainState(value){S.keychain=value?.saved===true;S.keychainAny=value?.any===true;}
+async function keychainStatus(){try{keychainState(await native('keychain_status'));}catch(error){keychainState(null);}}
 function pick(kind){return new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});window.webkit.messageHandlers.aegis.postMessage({id,native:'pick',kind});});}
 window.aegisReceive=value=>{
   if(value.event==='offline'){toast(value.data,true);$('#status').textContent=value.data;return;}
@@ -33,16 +36,19 @@ function tag(text,tone=''){return `<span class="badge ${tone}">${esc(text)}</spa
 function resultTone(row){return /Reikia|nepatvirt|nepavyko|neatitik/i.test(row.state)?'warn':row.mode==='selection_plan'?'purple':'good';}
 function button(text,action,primary=false,extra=''){return `<button class="${primary?'primary':'secondary'}" data-action="${action}" ${extra}>${text}</button>`;}
 function setBusy(value){S.busy=value;$('#refresh').classList.toggle('spinner',value);document.querySelectorAll('[data-mutates]').forEach(b=>b.disabled=value||(['check-files','save-plan'].includes(b.dataset.action)&&S.selected.size===0));}
-async function run(op,args={},success){
+async function run(op,args={},success,via){
   if(S.busy){toast('Palauk dabartinio veiksmo pabaigos.');return;}
   setBusy(true);
-  try{const value=await rpc(op,args);if(success)success(value);return value;}
+  // `via` names a native step that answers for this operation (Keychain connect: secrets never pass through here).
+  try{const value=via?await native(via):await rpc(op,args);if(success)await success(value);return value;}
   catch(error){toast(error.message,true);}
   finally{setBusy(false);}
 }
 async function refresh(redraw=true){
   if(S.busy||S.lab?.busy||S.meta?.research?.busy)return;
   return run('refresh',{},value=>{S.meta=value;S.results=value.results;S.catalog=value.catalog;S.lab=value.lab;
+    // Asked once the page answers: messages sent while it is still loading are not delivered.
+    if(S.keychain===undefined){S.keychain=false;keychainStatus().then(()=>{if(S.page==='research')render();});}
     $('#connection').className='connection '+(value.vm.state==='running'?'running':'');
     $('#connection').innerHTML='<i></i>'+esc(vmName());
     $('#status').textContent='Būsena patikrinta '+new Date().toLocaleTimeString('lt-LT',{hour:'2-digit',minute:'2-digit'});
@@ -136,7 +142,8 @@ function researchPage(){
   const verdict=res=>!res?tag('Neatlikta'):res.ok?tag('Sutampa','good'):tag('Nesutampa','warn');
   const row=(s,i)=>`<div class="research-step ${r.running===s.id?'running':''}"><div class="research-number">${i+1}</div><div class="grow"><div class="row research-title"><strong>${esc(s.title)}</strong>${tag('Būsena '+s.state,'purple')}${s.uac?tag('Reikės UAC'):''}${verdict(s.result)}</div><p>${esc(s.what)}</p><div class="research-expect"><span>Laukiama</span>${esc(s.expected)}</div>${s.result?`<div class="research-expect"><span>Gauta</span>${esc(s.result.summary)} <small class="muted">${esc(date(s.result.at))}</small></div><div class="research-expect"><span>VM</span>${esc(({VERIFIED:'Atkūrimas patvirtintas',PENDING:'Atkurta; patvirtinimas – kitą kartą paleidus',SNAPSHOT_CREATED:'Sukurta nauja švari kopija',NOT_REVERTED:'Atkūrimas neužfiksuotas – peržiūrėk'})[s.result.restore]||'—')}</div>`:''}</div><button class="${s.allowed&&!r.busy?'primary':'secondary'}" data-research-step="${esc(s.id)}" ${s.allowed&&!r.busy?'':'disabled'}>${s.result?'Kartoti':'Pradėti'}</button></div>`;
   const login=r.connected?`<div class="lab-state ${r.busy?'running':''}">${esc(r.status)}</div>${r.waiting?`<div class="callout research-wait"><strong>Tavo veiksmas</strong><pre>${esc(r.waiting)}</pre><div class="row"><button class="primary" data-research-answer="continue">Atlikau – tęsti</button><button class="secondary" data-research-answer="cancel">Atšaukti žingsnį</button></div></div>`:''}<div class="row">${button('Atverti Windows ↗','open-vm')}<button class="quiet" data-action="research-close" ${r.busy?'disabled':''}>Uždaryti sesiją</button></div>`:
-    `<form id="research-form" class="stack"><p>Įvesk esamus VM slaptažodžius. Jie laikomi tik atvertos sesijos atmintyje.</p><label class="setting-field">Fusion VM slaptažodis<input id="research-vm" type="password" autocomplete="off" required maxlength="1024"></label><label class="setting-field">AegisLab slaptažodis<input id="research-lab" type="password" autocomplete="off" required maxlength="1024"></label><button class="primary" type="submit">Prisijungti</button></form>`;
+    (S.keychain?`<div class="stack"><p>Slaptažodžiai išsaugoti macOS Keychain. Programa juos perduoda tiesiai laboratorijai, ne šiam langui.</p><button class="primary" data-action="keychain-connect">Prisijungti su Keychain</button><button class="quiet" data-action="keychain-forget">Pamiršti išsaugotus slaptažodžius</button></div>`:
+    `${S.keychainAny?`<div class="callout">Keychain liko tik vienas išsaugotas slaptažodis, todėl prisijungti su Keychain negalima. <button class="quiet" data-action="keychain-forget">Pamiršti išsaugotus slaptažodžius</button></div>`:''}<form id="research-form" class="stack"><p>Įvesk esamus VM slaptažodžius. Be Keychain jie laikomi tik atvertos sesijos atmintyje.</p><label class="setting-field">Fusion VM slaptažodis<input id="research-vm" type="password" autocomplete="off" required maxlength="1024"></label><label class="setting-field">AegisLab slaptažodis<input id="research-lab" type="password" autocomplete="off" required maxlength="1024"></label><label class="check-field"><input id="research-remember" type="checkbox"> Įsiminti macOS Keychain (kitą kartą nereikės įvesti)</label><button class="primary" type="submit">Prisijungti</button></form>`);
   const rh=r.rehearsal||{};
   const phase=(p,i)=>`<div class="research-step ${r.running===p.id?'running':''}"><div class="research-number">${i+1}</div><div class="grow"><div class="row research-title"><strong>${esc(p.title)}</strong>${tag(p.state==='Mac'?'Mac':'Būsena '+p.state,'purple')}${p.uac?tag('Reikės UAC'):''}${p.done?tag('Atlikta','good'):p.next?tag('Kitas'):tag('Laukia')}</div><p>${esc(p.what)}</p>${p.summary?`<div class="research-expect"><span>Gauta</span>${esc(p.summary)}</div>`:''}</div><button class="${p.allowed&&!r.busy?'primary':'secondary'}" data-rehearsal-step="${esc(p.id)}" ${p.allowed&&!r.busy?'':'disabled'}>${p.id==='plan'&&rh.finished?'Naujas':'Pradėti'}</button></div>`;
   const compare=rh.comparison?`<div class="research-step"><div class="grow"><div class="row research-title"><strong>Palyginimas su užrašytu prieš bandymą</strong></div>${Object.entries(rh.comparison).map(([k,v])=>`<div class="research-expect"><span>${esc(COMPARE[k]||k)}</span>${v.same?tag('Sutampa','good'):tag('Nesutampa','warn')}</div>`).join('')}${rh.result_key?`<div class="row"><button class="secondary" data-result="${esc(rh.result_key)}">Patikrintas rezultatas, sąnaudos ir eksportas ↗</button></div>`:''}</div></div>`:'';
@@ -202,6 +209,12 @@ async function action(name){
   if(name==='open-vm'){await run('open_vm');return;}
   if(name==='mount'){await run('mount',{},()=>toast('VM saugykla prijungta.'));await refresh();return;}
   if(name==='open-research'){await run('open_research');return;}
+  if(name==='keychain-connect'){await run('research_connect',{},value=>{S.meta.research=value;render();},'keychain_connect');return;}
+  if(name==='keychain-forget'){
+    // On a partial failure the native host answers with an error; the state is read again either way.
+    try{keychainState(await native('keychain_delete'));toast('Išsaugoti slaptažodžiai pašalinti iš Keychain.');}
+    catch(error){await keychainStatus();toast(error.message,true);}
+    render();return;}
   if(name==='research-close'){await run('research_close',{},value=>{S.meta.research=value;render();toast('Laboratorijos sesija uždaryta.');});return;}
   if(name==='lab-close'){await run('lab_close',{},()=>{S.lab=null;renderLab();toast('Sesija uždaryta.');});}
 }
@@ -254,9 +267,13 @@ document.addEventListener('submit',async event=>{
     await run('lab_connect',{vm_credential,lab_credential},value=>{S.lab=value;renderLab();});
   }
   if(form.id==='research-form'){
-    const vm_credential=$('#research-vm').value,lab_credential=$('#research-lab').value;
+    let vm_credential=$('#research-vm').value,lab_credential=$('#research-lab').value;const remember=$('#research-remember')?.checked;
     $('#research-vm').value='';$('#research-lab').value='';
-    await run('research_connect',{vm_credential,lab_credential},value=>{S.meta.research=value;render();});
+    // Saved only after the laboratory accepted them, so wrong passwords are never kept.
+    await run('research_connect',{vm_credential,lab_credential},async value=>{S.meta.research=value;
+      if(remember){try{keychainState(await native('keychain_save',{vm_credential,lab_credential}));toast('Slaptažodžiai išsaugoti macOS Keychain.');}catch(error){toast(error.message,true);}}
+      render();});
+    vm_credential=lab_credential='';
   }
   if(form.id==='settings-form')await run('settings',{vm_bundle:$('#vm_bundle').value,disk_image:$('#disk_image').value},()=>toast('Programos keliai išsaugoti.'));
   if(form.id==='local-form')await run('local_control',{selected:[...form.querySelectorAll('input:checked')].map(v=>v.value)},value=>{S.results=value.results;$('#local-output').textContent='Kontrolė baigta. '+value.report.files.length+' failų atsakymai išsaugoti; darbo kopijos išvalytos.';toast('Vietinė kontrolė baigta.');});

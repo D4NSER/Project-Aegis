@@ -592,6 +592,33 @@ frames, and allows no inline script or style. The native view uses a temporary
 WebKit data store. Credentials are submitted through in-memory process pipes,
 not command-line arguments, configuration files or a network listener.
 
+Optionally, the operator can keep the two laboratory passwords in the macOS
+login Keychain as generic passwords (service `local.project-aegis.laboratory`).
+The app creates the items itself, so the item's access list lets only this
+app build read them without asking; they are protected by the login keychain
+like other saved passwords. No data-protection or synchronised-item option is
+used, so no stronger accessibility rule is claimed. They are saved only after
+a successful connection: at that point the Fusion password has been checked
+(the encrypted VM was opened with it), while the AegisLab password is checked
+only at the first guest login of a cycle. "Connect with Keychain" is handled
+by the native host: it reads both items and writes the connect request
+straight to the backend pipe, so the passwords never reach the web view.
+"Forget" reports success only when both items were removed or were already
+absent; any other Keychain error is shown. The app reports both `saved` (both
+items present: connecting is offered) and `any` (at least one present), so
+after a partly failed removal "Forget" stays available, also after a restart,
+until the last item is gone. The
+helpers are plain functions that a self-test can compile against a separate
+test service (`AEGIS_KEYCHAIN_SELFTEST`, `AEGIS_KEYCHAIN_SERVICE`) without
+touching the operator's items. Rebuilding the binary changes its ad-hoc
+signature, so macOS asks once to allow the new build to read the items.
+
+The encrypted VM cannot be powered on through VIX. When a laboratory cycle
+needs a boot, the host opens the configured `.vmwarevm` bundle in Fusion,
+which starts the VM, and waits up to 180 s for it to run; only if that fails
+is the operator asked to start it. Checks that need the Windows desktop or
+UAC still wait for the operator by design.
+
 The compiled local app reads `AegisProjectRoot`, `AegisDataRoot`,
 `AegisLabStatus` and `AegisPython` from its private bundle configuration.
 `AegisHostLog` is optional and contains only host diagnostics. Compiled bundles,
@@ -653,7 +680,8 @@ info = {
 }
 (contents / 'Info.plist').write_bytes(plistlib.dumps(info))
 subprocess.run(['clang', '-fobjc-arc', str(project / 'src/mac_app.m'),
-                '-framework', 'Cocoa', '-framework', 'WebKit', '-o', str(binary)], check=True)
+                '-framework', 'Cocoa', '-framework', 'WebKit', '-framework', 'Security',
+                '-o', str(binary)], check=True)
 print(app)
 PY
 open '../aegis-desktop-local/Project Aegis.app'
