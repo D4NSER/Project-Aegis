@@ -38,5 +38,5 @@ jobs:
       - name: Compile native macOS host
         if: runner.os == 'macOS'
         run: >-
-          clang -fobjc-arc src/mac_app.m -framework Cocoa -framework WebKit
+          clang -fobjc-arc src/mac_app.m -framework Cocoa -framework WebKit -framework Security
           -o "$RUNNER_TEMP/aegis-control"
