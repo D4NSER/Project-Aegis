@@ -160,6 +160,30 @@ class PanelTests(unittest.TestCase):
             rows = list(csv.DictReader(archive.read('files.csv').decode('utf-8-sig').splitlines()))
         self.assertEqual("'=1+1", rows[0]['id'])
 
+    def test_s2_public_check_names_each_unsafe_entry(self):
+        """S2: file content, model texts, personal paths and e-mail addresses are found per archive entry."""
+        HOME = b'Us' + b'ers'
+        exchange = self.base / 'run' / 'model' / 'exchanges' / 'session-1'
+        exchange.mkdir(parents=True)
+        response = 'rule example { strings: $a = "AEGIS_CONTROL_MARKER" condition: $a }'
+        (exchange / '00-response.txt').write_text(response)
+        cases = {
+            'clean.csv': (b'id,status\nC1,NOT_DETECTED\nC:\\Lab\\AegisLabKit\\work\n', []),
+            'program.bin': (b'MZ\x90\x00rest', ['FILE_CONTENT']),
+            'nul.txt': (b'text\x00more', ['FILE_CONTENT']),
+            'model.txt': (('prefix ' + response).encode(), ['MODEL_EXCHANGE_TEXT']),
+            # Home-folder paths are assembled so this file holds none literally.
+            'mac.json': (b'{"path": "/' + HOME + b'/someone/data"}', ['PERSONAL_PATH']),
+            'windows.txt': (b'C:\\' + HOME + b'\\AegisLab\\Desktop\\x', ['PERSONAL_PATH']),
+            'escaped.json': (b'{"path": "c:\\\\' + HOME + b'\\\\Name\\\\run"}', ['PERSONAL_PATH']),
+            'mail.txt': (b'contact: someone@example.org', ['EMAIL_ADDRESS']),
+        }
+        findings = panel.public_safety({name: content for name, (content, _) in cases.items()},
+                                       self.base / 'run' / 'accounting.json')
+        for name, (_, expected) in cases.items():
+            with self.subTest(entry=name):
+                self.assertEqual(sorted(f['issue'] for f in findings if f['file'] == name), expected)
+
     def test_export_never_writes_into_selected_collection(self):
         folder, _ = self.controls.run(['plain'])
         target = self.collection / 'export.zip'

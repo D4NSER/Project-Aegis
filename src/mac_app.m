@@ -1,7 +1,65 @@
-// Local WebKit shell. No HTTP server, remote navigation or persistent secrets.
+// Local WebKit shell. No HTTP server or remote navigation. The two laboratory passwords are kept
+// only if the operator chooses to, as generic passwords in the macOS login Keychain, which this app
+// creates and is the only program allowed to read without asking. When connecting from the
+// Keychain they go straight to the backend pipe and never reach the web view.
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#import <Security/Security.h>
 
+#ifndef AEGIS_KEYCHAIN_SERVICE
+#define AEGIS_KEYCHAIN_SERVICE @"local.project-aegis.laboratory"
+#endif
+static NSString *const AegisKeychainService=AEGIS_KEYCHAIN_SERVICE;
+static NSString *const AegisVMAccount=@"fusion-vm";
+static NSString *const AegisLabAccount=@"aegislab";
+
+// Keychain helpers, kept apart from the window so they can be checked against a test service.
+static NSDictionary *AegisKeychainQuery(NSString *service,NSString *account){
+    return @{(id)kSecClass:(id)kSecClassGenericPassword,(id)kSecAttrService:service,(id)kSecAttrAccount:account};
+}
+static BOOL AegisKeychainHas(NSString *service,NSString *account){
+    NSMutableDictionary *query=[AegisKeychainQuery(service,account) mutableCopy];
+    query[(id)kSecReturnAttributes]=@YES;query[(id)kSecMatchLimit]=(id)kSecMatchLimitOne;
+    CFTypeRef found=NULL;OSStatus status=SecItemCopyMatching((__bridge CFDictionaryRef)query,&found);
+    if(found)CFRelease(found);
+    if(status!=errSecSuccess && status!=errSecItemNotFound)NSLog(@"Keychain lookup for %@ returned %d",account,(int)status);
+    return status==errSecSuccess;
+}
+static NSString *AegisKeychainRead(NSString *service,NSString *account){
+    NSMutableDictionary *query=[AegisKeychainQuery(service,account) mutableCopy];
+    query[(id)kSecReturnData]=@YES;query[(id)kSecMatchLimit]=(id)kSecMatchLimitOne;
+    CFTypeRef found=NULL;
+    if(SecItemCopyMatching((__bridge CFDictionaryRef)query,&found)!=errSecSuccess || !found)return nil;
+    NSData *data=(__bridge_transfer NSData *)found;
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+// True only when every item is gone: removed now, or already absent.
+static BOOL AegisKeychainDelete(NSString *service,NSArray<NSString *> *accounts){
+    BOOL removed=YES;
+    for(NSString *account in accounts){
+        OSStatus status=SecItemDelete((__bridge CFDictionaryRef)AegisKeychainQuery(service,account));
+        if(status!=errSecSuccess && status!=errSecItemNotFound){
+            NSLog(@"Keychain removal for %@ returned %d",account,(int)status);removed=NO;
+        }
+    }
+    return removed;
+}
+static BOOL AegisKeychainSave(NSString *service,NSString *account,NSString *value){
+    if(!AegisKeychainDelete(service,@[account]))return NO;
+    NSMutableDictionary *item=[AegisKeychainQuery(service,account) mutableCopy];
+    item[(id)kSecValueData]=[value dataUsingEncoding:NSUTF8StringEncoding];
+    item[(id)kSecAttrLabel]=[@"Project Aegis laboratorija – " stringByAppendingString:account];
+    return SecItemAdd((__bridge CFDictionaryRef)item,NULL)==errSecSuccess;
+}
+
+// What is stored: `saved` when both passwords are there (connecting is possible), `any` while at
+// least one is left (so a partly failed removal can still be finished from the app).
+static NSDictionary *AegisKeychainState(NSString *service){
+    BOOL vm=AegisKeychainHas(service,AegisVMAccount),lab=AegisKeychainHas(service,AegisLabAccount);
+    return @{@"saved":(vm && lab) ? @YES : @NO,@"any":(vm || lab) ? @YES : @NO};
+}
+
+#ifndef AEGIS_KEYCHAIN_SELFTEST
 @interface AegisApp : NSObject <NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate>
 @property NSWindow *window;
 @property WKWebView *web;
@@ -15,6 +73,43 @@
 @end
 
 @implementation AegisApp
+- (void)reply:(id)identifier ok:(BOOL)ok data:(id)data error:(NSString *)error {
+    [self send:ok ? @{@"id":identifier ?: @0,@"ok":@YES,@"data":data ?: NSNull.null}
+                  : @{@"id":identifier ?: @0,@"ok":@NO,@"error":error ?: @"Veiksmas nebaigtas."}];
+}
+- (void)writeBackend:(NSDictionary *)value identifier:(id)identifier {
+    NSData *data=[NSJSONSerialization dataWithJSONObject:value options:0 error:nil];
+    if(!data || data.length>65536){[self reply:identifier ok:NO data:nil error:@"Netinkama užklausa."];return;}
+    NSMutableData *line=[data mutableCopy];[line appendData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    @try{[self.input writeData:line];}@catch(NSException *exception){
+        [self reply:identifier ok:NO data:nil error:@"Programos ryšys nepasiekiamas."];
+    }
+}
+- (void)keychainMessage:(NSDictionary *)body {
+    NSString *native=body[@"native"];id identifier=body[@"id"];
+    if([native isEqual:@"keychain_status"]){
+        [self reply:identifier ok:YES data:AegisKeychainState(AegisKeychainService) error:nil];
+    }else if([native isEqual:@"keychain_save"]){
+        NSString *vm=body[@"vm_credential"],*lab=body[@"lab_credential"];
+        if(![vm isKindOfClass:NSString.class] || ![lab isKindOfClass:NSString.class] || !vm.length || !lab.length
+           || vm.length>1024 || lab.length>1024){[self reply:identifier ok:NO data:nil error:@"Netinkami slaptažodžiai."];return;}
+        if(!AegisKeychainSave(AegisKeychainService,AegisVMAccount,vm) || !AegisKeychainSave(AegisKeychainService,AegisLabAccount,lab)){
+            AegisKeychainDelete(AegisKeychainService,@[AegisVMAccount,AegisLabAccount]);[self reply:identifier ok:NO data:nil error:@"Keychain neišsaugojo slaptažodžių."];return;
+        }
+        [self reply:identifier ok:YES data:AegisKeychainState(AegisKeychainService) error:nil];
+    }else if([native isEqual:@"keychain_delete"]){
+        // Success only when both items are gone; otherwise say so, and the stored passwords stay listed.
+        if(AegisKeychainDelete(AegisKeychainService,@[AegisVMAccount,AegisLabAccount]))
+            [self reply:identifier ok:YES data:AegisKeychainState(AegisKeychainService) error:nil];
+        else [self reply:identifier ok:NO data:nil error:@"Keychain nepašalino visų išsaugotų slaptažodžių."];
+    }else if([native isEqual:@"keychain_connect"]){
+        // Only the laboratory connection may use the stored passwords; the backend answers with this id.
+        NSString *vm=AegisKeychainRead(AegisKeychainService,AegisVMAccount),*lab=AegisKeychainRead(AegisKeychainService,AegisLabAccount);
+        if(!vm || !lab){[self reply:identifier ok:NO data:nil error:@"Keychain nepateikė abiejų slaptažodžių."];return;}
+        [self writeBackend:@{@"id":identifier ?: @0,@"op":@"research_connect",@"args":@{@"vm_credential":vm,@"lab_credential":lab}}
+                identifier:identifier];
+    }
+}
 - (void)send:(NSDictionary *)value {
     NSData *data=[NSJSONSerialization dataWithJSONObject:value options:NSJSONWritingFragmentsAllowed error:nil];
     if(!data)return;
@@ -99,10 +194,14 @@
     [self.web loadFileURL:self.indexURL allowingReadAccessToURL:self.indexURL.URLByDeletingLastPathComponent];
 }
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
-    if(!message.frameInfo.mainFrame || ![message.body isKindOfClass:NSDictionary.class] ||
-       ![self.web.URL.URLByStandardizingPath.path isEqual:self.indexURL.URLByStandardizingPath.path])return;
+    // The sending frame's own document must be the main local page; the web view's URL can still be
+    // unset while that page is loading, which used to drop its first messages.
+    NSURL *sender=message.frameInfo.request.URL;
+    if(!message.frameInfo.mainFrame || ![message.body isKindOfClass:NSDictionary.class] || !sender.isFileURL ||
+       ![sender.URLByStandardizingPath.path isEqual:self.indexURL.URLByStandardizingPath.path])return;
     NSDictionary *body=message.body;NSString *native=body[@"native"];
     if([native isEqual:@"quit"]){self.quitting=YES;[NSApp terminate:nil];return;}
+    if([native hasPrefix:@"keychain_"]){[self keychainMessage:body];return;}
     if([native isEqual:@"pick"]){
         NSString *kind=body[@"kind"];NSNumber *identifier=body[@"id"];
         if(![@[@"collection",@"vm",@"image",@"plan",@"export"] containsObject:kind])return;
@@ -159,3 +258,4 @@ int main(int argc,const char **argv){
     }
     return 0;
 }
+#endif

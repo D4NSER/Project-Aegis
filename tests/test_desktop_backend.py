@@ -34,6 +34,22 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.bridge.dispatch('result',{'key':'../../lab.json'})
         with self.assertRaises(ValueError):self.bridge.dispatch('open_result',{'key':str(self.status)})
 
+    def test_an_invalid_record_names_its_reason(self):
+        from desktop_backend import invalid_reason
+        self.assertEqual(invalid_reason(KeyError('plan')),'Trūksta lauko: plan')
+        self.assertEqual(invalid_reason(FileNotFoundError(2,'missing','/x/series.json')),'Trūksta failo: series.json')
+        self.assertEqual(invalid_reason(json.JSONDecodeError('bad','{',0)),'Sugadintas JSON failas')
+        self.assertTrue(invalid_reason(ValueError('x'*500)).endswith('...'))
+        folder=self.base/'panel'/'rehearsals'/'run-1';folder.mkdir(parents=True)
+        (folder/'accounting.json').write_text('{}')
+        (row,)=[r for r in self.bridge.results() if r['key'].startswith('rehearsals')]
+        self.assertEqual((row['mode'],row['reason']),('invalid','Trūksta failo: plan.json'))
+        preview=self.bridge.dispatch('demo',{}) and self.bridge.dispatch('plan',{'selected':['marker'],'title':'P'})
+        key=next(r['key'] for r in preview['results'] if r['mode']=='selection_plan')
+        shown=self.bridge.dispatch('export_preview',{'key':key})
+        self.assertEqual((shown['mode'],shown['blocked']),('selection_plan',False))
+        self.assertIn('report.json',[f['name'] for f in shown['files']])
+
     def test_unknown_actions_and_unselected_files_are_rejected(self):
         with self.assertRaises(ValueError):self.bridge.dispatch('run_arbitrary_program',{})
         with self.assertRaises(ValueError):self.bridge.dispatch('lab_action',{'action':'cycle'})
