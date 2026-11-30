@@ -209,7 +209,7 @@ def read_json(path, limit=REPORT_LIMIT):
 
 class ResearchLab:
     def __init__(self, connection, workspace, *, username, credential, tools, prompt=input,
-                 progress=print, poll_seconds=3, wait_limit=1200, start_vm=None, boot_wait_seconds=180):
+                 progress=print, poll_seconds=3, wait_limit=1200, start_vm=None, boot_wait_seconds=180, stage=None):
         self.connection = connection
         self.workspace = aegis.external_path(workspace)
         self.root = self.workspace / "research-lab"
@@ -225,9 +225,13 @@ class ResearchLab:
         self.poll_seconds, self.wait_limit = poll_seconds, wait_limit
         # Fusion cannot power on this encrypted VM through VIX; opening its bundle in Fusion starts it.
         self.start_vm, self.boot_wait_seconds = start_vm, boot_wait_seconds
+        # The cycle's current stage for the app: revert, start, desktop, run, uac, fetch, restore.
+        self.stage = stage or (lambda name: None)
         self.source = Path(__file__).resolve().parent
         self.python = None
         self.booted = None
+        # The cold snapshot the current cycle works on, from revert to restore (None between cycles).
+        self.copy = None
 
     # --- registry of cold states -------------------------------------------------
     def state(self, name):
@@ -253,11 +257,14 @@ class ResearchLab:
     def boot(self, snapshot, *, desktop=False):
         """Revert to a cold snapshot, start it and log in; then prove earlier kits are gone."""
         snapshot_name(snapshot)
+        self.copy = snapshot
+        self.stage("revert")
         if not self.connection.state()["powered_off"]:
             self.progress("VM įjungta: įprastai išjungiama prieš atkūrimą…")
             self.connection.shutdown()
         self.connection.revert_cold_snapshot(snapshot)
         self.booted = None
+        self.stage("start")
         try:
             self.connection.power_on()
         except ManualBootRequired:
@@ -268,6 +275,7 @@ class ResearchLab:
                         break
         self.connection.wait_tools()
         if desktop:
+            self.stage("desktop")
             self.prompt("Fusion lange prisijunk prie AegisLab darbalaukio ir spausk Enter… ")
         self.login()
         self.booted = snapshot
@@ -326,12 +334,13 @@ class ResearchLab:
         if not self.connection.state()["powered_off"]:
             self.connection.shutdown()
         self.connection.revert_cold_snapshot(snapshot)
-        self.booted = None
+        self.booted = self.copy = None
 
     def revert(self, cycle, snapshot):
+        self.stage("restore")
         self.connection.shutdown()
         self.connection.revert_cold_snapshot(snapshot)
-        self.booted = None
+        self.booted = self.copy = None
         write_json(cycle / "reverted.json", {"reverted_at_utc": now(), "snapshot": snapshot,
                                              "restore_proof": "checked at the next boot"})
 
@@ -368,6 +377,8 @@ class ResearchLab:
         failure = kit / "failure-report.json"
         arguments = windows_arguments(kit / "src" / "guest_research_lab.py", "--action", action,
                                       "--request", kit / "request.json", "--output", output)
+        if launcher is not None:
+            self.stage("uac")
         if launcher is None:
             code = self.connection.run(self.python, arguments, timeout=RUN_SECONDS)
             if not (self.connection.exists(str(output)) or self.connection.exists(str(failure))):
@@ -390,6 +401,7 @@ class ResearchLab:
             if time.monotonic() >= deadline:
                 raise TimeoutError("No guest report arrived; the VM will be restored without a result")
             time.sleep(self.poll_seconds)
+        self.stage("fetch")
         if self.connection.exists(str(failure)):
             self.connection.copy_from(str(failure), cycle / "failure.json")
             value = read_json(cycle / "failure.json")
@@ -428,6 +440,7 @@ class ResearchLab:
                 self.abandon(snapshot)
             raise
         try:
+            self.stage("run")
             self.upload(kit, uploads)
             report = self.execute(action, cycle, kit, launcher)
             if fetch:

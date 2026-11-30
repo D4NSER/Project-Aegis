@@ -981,6 +981,48 @@ class HostBuildTests(unittest.TestCase):
                 vm_research_lab.snapshot_name(name)
 
 
+class StageTests(unittest.TestCase):
+    """The app is told which stage of a cycle runs, so it can show the automation's progress."""
+
+    def test_a_cycle_reports_its_stages_in_order(self):
+        import tempfile as tf
+        with tf.TemporaryDirectory() as temp:
+            workspace = Path(temp) / "panel"
+            workspace.mkdir()
+            stages = []
+            vm = FakeVM([TOOLCHAIN], lambda action, request, kit, vm, elevated: {
+                "kind": "lab_probe", "run_id": request["run_id"], "state": "A", "defender": dict(STATE_A),
+                "active_network_adapters": [], "inventory_error": None})
+            lab_ = vm_research_lab.ResearchLab(vm, workspace, username="AegisLab", credential="x", tools=TOOLS,
+                                               prompt=lambda m: None, progress=lambda m: None, poll_seconds=0,
+                                               wait_limit=5, stage=stages.append)
+            lab_.cycle("probe", {}, state="A", snapshot=TOOLCHAIN)
+            self.assertEqual(stages, ["revert", "start", "run", "fetch", "restore"])
+            stages.clear()
+            vm.guest = lambda *a: {"kind": "eicar_realtime_control", "run_id": a[1]["run_id"]}
+            lab_.cycle("eicar_realtime", {}, state="A", snapshot=TOOLCHAIN)
+            # An elevated check waits for the desktop login and then for UAC.
+            self.assertEqual(stages, ["revert", "start", "desktop", "run", "uac", "fetch", "restore"])
+
+    def test_the_copy_in_use_is_known_from_revert_to_restore(self):
+        import tempfile as tf
+        with tf.TemporaryDirectory() as temp:
+            workspace = Path(temp) / "panel"
+            workspace.mkdir()
+            seen, holder = [], []
+            vm = FakeVM([TOOLCHAIN], lambda action, request, kit, vm, elevated: {
+                "kind": "lab_probe", "run_id": request["run_id"], "state": "A", "defender": dict(STATE_A),
+                "active_network_adapters": [], "inventory_error": None})
+            lab_ = vm_research_lab.ResearchLab(vm, workspace, username="AegisLab", credential="x", tools=TOOLS,
+                                               prompt=lambda m: None, progress=lambda m: None, poll_seconds=0,
+                                               wait_limit=5, stage=lambda name: seen.append((name, holder[0].copy)))
+            holder.append(lab_)
+            self.assertIsNone(lab_.copy)
+            lab_.cycle("probe", {}, state="A", snapshot=TOOLCHAIN)
+            # Every stage of the cycle names the copy, so the app marks only that one.
+            self.assertEqual({TOOLCHAIN}, {copy for _, copy in seen})
+            self.assertIsNone(lab_.copy)
+
 class AutomaticStartTests(unittest.TestCase):
     """The encrypted VM is started by opening it in Fusion; the operator is asked only if that fails."""
 

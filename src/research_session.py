@@ -15,6 +15,7 @@ import math
 from pathlib import Path, PureWindowsPath
 import queue
 import threading
+import time
 
 import aegis
 from control_workspace import write_json
@@ -394,6 +395,7 @@ class ResearchSession:
         self.status = "Įvesk abu laboratorijos slaptažodžius."
         self.history = ""
         self.waiting = None
+        self.stage = None  # the running cycle's stage (vm_research_lab: revert, start, desktop, run, uac, fetch, restore)
         self.answer = threading.Event()
         self.closed = self.cancelled = False
         self.actions = queue.Queue()
@@ -413,7 +415,8 @@ class ResearchSession:
 
     def log(self, message):
         self.status = message
-        self.history = (self.history + message + "\n")[-16000:]
+        # Each history line starts with the local time, so the app can show when it happened.
+        self.history = (self.history + time.strftime("%H:%M") + " " + message + "\n")[-16000:]
 
     def ask(self, message):
         """Called from the worker: show the request and wait for the operator."""
@@ -497,7 +500,7 @@ class ResearchSession:
                                          else type(exc).__name__))
             finally:
                 payload = None
-                self.busy, self.running, self.waiting = False, None, None
+                self.busy, self.running, self.waiting, self.stage = False, None, None, None
 
     def connect(self, vm_credential, lab_credential):
         from vm_research_lab import ResearchLab
@@ -506,8 +509,11 @@ class ResearchSession:
         connection = self.connect_vm(vm_credential)
         self.lab = ResearchLab(connection, self.workspace, username=self.config.get("guest_username", "AegisLab"),
                                credential=lab_credential, tools=inputs["tools"], prompt=self.ask, progress=self.log,
-                               start_vm=self.start_vm)
+                               start_vm=self.start_vm, stage=self.set_stage)
         self.log("Prisijungta. Pasirink žingsnį.")
+
+    def set_stage(self, name):
+        self.stage = name
 
     def start_vm(self):
         """Open the configured VM bundle in Fusion (the only start route for this encrypted VM)."""
@@ -574,8 +580,10 @@ class ResearchSession:
     def snapshot(self):
         states, results = step_results(self.workspace)
         allowed = [] if self.busy or not self.lab else self.allowed()
-        return {"connected": bool(self.lab), "busy": self.busy, "running": self.running, "status": self.status,
-                "waiting": self.waiting, "history": self.history,
+        uac = next((item["uac"] for item in (*STEPS, *REHEARSAL) if item["id"] == self.running), False)
+        return {"session_open": True, "connected": bool(self.lab), "busy": self.busy, "running": self.running, "status": self.status,
+                "waiting": self.waiting, "history": self.history, "stage": self.stage, "running_uac": uac,
+                "copy": getattr(self.lab, "copy", None) if self.busy else None,
                 "states": {k: ({"snapshot": v["snapshot"], "registered_at_utc": v["registered_at_utc"]} if v else None)
                            for k, v in states.items()},
                 "steps": [{**step, "allowed": step["id"] in allowed, "result": results.get(step["id"])}
@@ -598,8 +606,8 @@ class ResearchSession:
 def overview(workspace):
     """Read-only view for the section before a session is opened."""
     states, results = step_results(workspace)
-    return {"connected": False, "busy": False, "running": None, "status": "Įvesk abu laboratorijos slaptažodžius.",
-            "waiting": None, "history": "",
+    return {"session_open": False, "connected": False, "busy": False, "running": None, "status": "Įvesk abu laboratorijos slaptažodžius.",
+            "waiting": None, "history": "", "stage": None, "running_uac": False, "copy": None,
             "states": {k: ({"snapshot": v["snapshot"], "registered_at_utc": v["registered_at_utc"]} if v else None)
                        for k, v in states.items()},
             "steps": [{**step, "allowed": False, "result": results.get(step["id"])} for step in STEPS],

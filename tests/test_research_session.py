@@ -118,6 +118,8 @@ class SessionTests(unittest.TestCase):
         return [s["id"] for s in self.session.snapshot()["steps"] if s["allowed"]]
 
     def test_steps_open_in_protocol_order(self):
+        self.assertTrue(self.session.snapshot()["session_open"])
+        self.assertFalse(self.session.snapshot()["connected"])
         self.session.submit("connect", ("vm-fixture", "lab-fixture"))
         view = self.settle()
         self.assertTrue(view["connected"])
@@ -137,6 +139,8 @@ class SessionTests(unittest.TestCase):
         self.assertIn("AegisLab darbalaukio", view["waiting"])
         self.assertIn("Atlikau – tęsti", view["waiting"])
         self.assertNotIn("Enter", view["waiting"])
+        # The app shows the VM as running and marks the copy this cycle uses.
+        self.assertEqual((view["stage"], view["copy"]), ("desktop", SNAPSHOT))
         self.session.submit("continue")
         view = self.settle()
         result = view["steps"][1]["result"]
@@ -298,6 +302,7 @@ class BackendTests(unittest.TestCase):
 
     def test_overview_and_guards(self):
         view = self.bridge.dispatch("refresh", {})["research"]
+        self.assertFalse(view["session_open"])
         self.assertEqual([s["id"] for s in view["steps"]], research_session.STEP_IDS)
         self.assertFalse(any(s["allowed"] for s in view["steps"]))
         with self.assertRaisesRegex(ValueError, "prisijunk"):

@@ -603,6 +603,29 @@ segment comparable is a protocol decision recorded outside this code.
 
 ## Native WebKit desktop
 
+The Laboratorija page uses four zones that fill the window.
+Laboratorija: "Now" (login, the running cycle's stages or the next step), the
+flow (controls collapsed into one row, rehearsal phases), the VM state and the
+recent events. The running cycle reports its stage (`revert`, `start`,
+`desktop`, `run`, `uac`, `fetch`, `restore`) through `ResearchLab(stage=…)`, so
+the app shows where the automation is and what needs the operator; history
+lines carry the local time. Rezultatai keeps the record list on the left.
+The selected record has a summary, full-width file and cost tables, and
+export with its S2 preview. The evidence checks and technical record
+are separate disclosures in the summary.
+Colours: purple for the operator's action, green for matches, coral for
+warnings. Pradžia keeps its original layout; its laboratory button opens the
+Laboratorija page. Nustatymai uses four zones: VM and storage, access and
+interface (Keychain, session, reduced motion), program paths and the Mac
+control. Vadovas has nine topics (seven work steps and
+two help topics, including a glossary); each names where it applies in the app,
+lists three or four steps, keeps details behind one disclosure and links to the
+page it describes.
+
+Research events update the VM card and top bar together. The separate
+plan-transfer panel asks the operator to finish any active action and close
+the main laboratory session before it shows its own sign-in form.
+
 `src/mac_app.m` loads exactly `src/desktop_ui/index.html` and its two reviewed
 local assets. Its navigation delegate rejects other document destinations;
 only the main local document can use the fixed native bridge. The content
