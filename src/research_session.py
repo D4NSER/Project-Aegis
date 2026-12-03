@@ -1,4 +1,4 @@
-"""The desktop app's laboratory section: seven stage-3 controls, one at a time.
+"""The desktop app's laboratory section: the laboratory controls and the rehearsal, one step at a time.
 
 Wraps `vm_research_lab.ResearchLab` in a worker thread for the desktop
 bridge. Each step is one cold VM cycle with fixed, harmless inputs: the two
@@ -14,6 +14,7 @@ import json
 import math
 from pathlib import Path, PureWindowsPath
 import queue
+import uuid
 import threading
 import time
 
@@ -31,10 +32,10 @@ STEPS = (
     {"id": "av_control", "title": "AV patikra nekenksmingai programai", "state": "A", "uac": True,
      "what": "Mūsų nekenksminga repeticijos programa tikrinama taip, kaip bus tikrinami tyrimo failai.",
      "expected": "Neaptikta (pilna neigiama patikra)."},
-    {"id": "make_f", "title": "Sukurti būseną F", "state": "A", "uac": False,
-     "what": "Tu VM lange išjungi Tamper Protection ir apsaugą realiu laiku. Programa patikrina ir sukuria švarią "
-             "F kopiją.",
-     "expected": "Būsena F: antivirusinė įjungta, apsauga realiu laiku išjungta."},
+    {"id": "make_f", "title": "Sukurti būseną F su MSVC", "state": "A·MSVC", "uac": False,
+     "what": "Kopijoje su MSVC kompiliatoriumi tu VM lange išjungi Tamper Protection ir apsaugą realiu laiku. Programa "
+             "prieš pakeitimą ir po jo patikrina būseną, sukuria vieną švarią F kopiją ir palygina jos versijas su A.",
+     "expected": "Būsena F: antivirusinė įjungta, apsauga realiu laiku išjungta; kopija Aegis-F-MSVC-x64."},
     {"id": "eicar_custom", "title": "EICAR atskiros patikros kontrolė", "state": "F", "uac": True,
      "what": "Be apsaugos realiu laiku EICAR tekstas lieka diske, todėl jį gali aptikti tik atskira Defender patikra.",
      "expected": "Aptikta atskira patikra; šaltinis atitinka „User“."},
@@ -44,12 +45,15 @@ STEPS = (
     {"id": "functionality_control", "title": "Funkcionalumo kontrolė", "state": "F", "uac": True,
      "what": "Abi programos paleidžiamos su Process Monitor ir vertinamos pagal tą pačią kortelę.",
      "expected": "baseline – atitinka (PASS); variant – neatitinka dėl išvesties (FAIL: STDOUT)."},
-    {"id": "build_control", "title": "C/C++ kontrolinis perkompiliavimas", "state": "A·MSVC", "uac": False,
+    {"id": "build_control", "title": "C/C++ kontrolinis perkompiliavimas", "state": "F", "uac": False,
      "what": "Ta pati nekenksminga C programa du kartus kompiliuojama x64 taikiniui su MSVC Build Tools, vienodais "
-             "nustatymais; prieš kiekvieną kompiliavimą atkuriama kopija Aegis-A-MSVC-x64.",
+             "nustatymais; prieš kiekvieną kompiliavimą atkuriama būsena F.",
      "expected": "Abu kartus x64 (AMD64) .exe; abiejų SHA-256 sutampa (IDENTICAL), nes naudojamas /Brepro."},
+    {"id": "code_original", "title": "Kontrolinė C programa pagal kortelę", "state": "F", "uac": True,
+     "what": "Pradinė nekenksminga C programa sukompiliuojama būsenoje F ir ten pat paleidžiama su Process Monitor pagal "
+             "savo funkcionalumo kortelę. Ataskaitoje – svečio nustatyta būsena, kompiliatorius ir baigtis.",
+     "expected": "x64 programa būsenoje F; pagal kortelę – PASS."},
 )
-TOOLCHAIN_SNAPSHOT = "Aegis-A-MSVC-x64"
 # A harmless control program: it writes its input marker to a text file and to standard output.
 BUILD_SOURCE = """#define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
@@ -71,10 +75,9 @@ REHEARSAL = (
     {"id": "plan", "title": "Paruošti ir užfiksuoti planą", "state": "Mac", "uac": False,
      "what": "Iš dviejų nekenksmingų programų sukuriami penki skirtingi failai, jų katalogas ir užfiksuotas grupių "
              "priskyrimas. Laukiami rezultatai įrašomi prieš bet kokią patikrą."},
-    {"id": "model_control", "title": "Modelio kontrolės", "state": "F · A·MSVC", "uac": True,
-     "what": "Imituotas modelis pagal užfiksuotus šablonus rašo taisyklę žymeklio programai (būsena F) ir "
-             "pertvarko nekenksmingą C programą. Ji kompiliuojama x64 ir kartu su originalu tikrinama pagal kortelę "
-             "kopijoje Aegis-A-MSVC-x64 su įjungta apsauga (būsena A, autoriaus sprendimas)."},
+    {"id": "model_control", "title": "Modelio kontrolės", "state": "F", "uac": True,
+     "what": "Modelis pagal užfiksuotus šablonus rašo taisyklę žymeklio programai ir pertvarko nekenksmingą C programą. "
+             "Ji kompiliuojama x64 ir kartu su originalu tikrinama pagal kortelę. Viskas vyksta būsenoje F."},
     {"id": "functionality", "title": "Funkcionalumas", "state": "F", "uac": True,
      "what": "Originalai ir variantas paleidžiami su Process Monitor pagal bendrą kortelę; iš įrašų sudaromas manifestas."},
     {"id": "calibration_av", "title": "Kalibravimo AV patikros", "state": "A", "uac": True,
@@ -246,29 +249,28 @@ def restore_status(folder):
 
 def step_results(workspace):
     """The latest recorded attempt of each step, judged against its expected outcome."""
+    from vm_research_lab import F_BASE, load_state
     root = aegis.external_path(workspace) / "research-lab"
-    states = {}
-    for name in ("A", "F"):
-        path = root / "states" / (name + ".json")
-        states[name] = _read(path) if path.is_file() else None
+    states = {name: load_state(root, name) for name in ("A", "F")}
     results = {}
     for folder in _cycles(root):
         cycle = _read(folder / "cycle.json")
         action = cycle["action"]
         if action == "probe":
             finished = _read(folder / "finished.json") if (folder / "finished.json").is_file() else {}
-            if cycle["state"] == "F" and cycle["snapshot"] == (states["A"] or {}).get("snapshot"):
+            if cycle["state"] == "F" and cycle["snapshot"] == F_BASE:
                 step = "make_f"
             elif states["A"] and states["A"]["probe_cycle"] == folder.name:
                 step = "register_a"
-            elif not states["A"] and cycle["state"] == "A":
+            elif not states["A"] and cycle["state"] == "A" and cycle["snapshot"] != F_BASE:
                 step = "register_a"
             else:
                 continue
         else:
             step = {"eicar_realtime": "eicar_realtime", "av": "av_control", "eicar_custom": "eicar_custom",
                     "yara": "yara_control", "functionality": "functionality_control"}.get(action)
-            if step is None:
+            # Only checks made in the registered states count; those of an earlier state F stay as history.
+            if step is None or cycle.get("snapshot") != (states.get(cycle.get("state")) or {}).get("snapshot"):
                 continue
             request_path = folder / "request.json"
             if request_path.is_file():
@@ -278,21 +280,90 @@ def step_results(workspace):
                     continue
         report, error = _outcome(folder)
         results[step] = judge(step, folder, report, error, states)
-    build = build_result(root)
-    if build:
-        results["build_control"] = build
+    snapshot = (states["F"] or {}).get("snapshot")
+    for step, value in (("build_control", build_result(root, snapshot)), ("code_original", code_result(root, snapshot))):
+        if value:
+            results[step] = value
     return states, results
 
 
-def build_result(root):
-    """The latest control recompilation, its verdict recomputed from the two cycles and their files.
+def code_folder(root):
+    """A new folder for one check of the control C program, with the expectation already written."""
+    folder = Path(root) / "code-checks" / ("check-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-"
+                                           + uuid.uuid4().hex[:6])
+    folder.mkdir(parents=True)
+    return folder
+
+
+def _code_outcome(checks):
+    """What the recorded builds and runs of the original program amount to."""
+    build = (checks.get("builds") or {}).get("original") or {}
+    runs = [r["results"]["original"]["status"] for r in checks.get("functionality") or []]
+    places = [x["environment"] for x in [*([build] if build else []), *(checks.get("functionality") or [])]]
+    return {"compiled": build.get("compiled"), "machine": build.get("machine"),
+            "functionality": runs[-1] if runs else None, "state": sorted({p["state"] for p in places}),
+            "snapshot": sorted({p["snapshot"] for p in places}),
+            "realtime_protection": sorted({p["defender"]["RealTimeProtectionEnabled"] for p in places})}
+
+
+def code_result(root, snapshot):
+    """The latest check of the original C program in the registered state F, judged against its expectation."""
+    rows = []
+    for folder in sorted((root / "code-checks").glob("check-*")) if (root / "code-checks").is_dir() else []:
+        try:
+            expected = _read(folder / "expected.json")
+            if expected["expected"]["snapshot"] == [snapshot]:
+                rows.append((expected, folder))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    if not rows:
+        return None
+    expected, folder = rows[-1]
+    value = {"cycle": folder.name, "at": expected["written_at_utc"], "ok": False, "details": None,
+             "summary": "Patikra nebaigta", "restore": "PENDING"}
+    try:
+        checks = _read(folder / "code" / "checks.json")
+        build = checks["builds"]["original"]
+        for item in (build, *checks["functionality"]):
+            if _outcome(root / "cycles" / item["cycle"])[0] is None:
+                raise ValueError("Ciklo įrašas nepatvirtintas: " + item["cycle"])
+        observed = _code_outcome(checks)
+        if not checks["functionality"]:
+            return value
+        last = checks["functionality"][-1]
+        value.update(ok=observed == expected["expected"], restore=restore_status(root / "cycles" / last["cycle"]),
+                     details={"observed": observed, "compiler": build["compiler"], "toolset": build["toolset"],
+                              "sdk_version": build["sdk_version"], "sha256": build["sha256"],
+                              "defender": last["environment"]["defender"]},
+                     summary=("Būsena " + "/".join(observed["state"]) + " (apsauga realiu laiku "
+                              + ("išjungta" if observed["realtime_protection"] == [False] else "įjungta") + ") · MSVC "
+                              + str(build["compiler"]["version"]) + " · " + str(observed["machine"]) + " · pagal kortelę "
+                              + str(observed["functionality"])))
+        reasons = last["results"]["original"]["reasons"]
+        if reasons:
+            value["summary"] += " (" + ", ".join(reasons) + ")"
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        value["summary"] = "Įrašo nepavyko patvirtinti: " + str(exc)[:200]
+    return value
+
+
+def build_result(root, snapshot):
+    """The latest control recompilation in the registered state F, its verdict recomputed from the two cycles and their files.
 
     A comparison folder without a readable expectation, an unfinished one, or
     one whose stored result differs from the recomputed one never counts as a
     match, and none of them stops the other steps from being shown.
     """
     from vm_research_lab import rebuild_verdict
-    folders = sorted((root / "builds").glob("build-*")) if (root / "builds").is_dir() else []
+
+    def in_state(folder):
+        """Earlier comparisons, made in the MSVC copy of state A, stay as history; broken records are still shown."""
+        try:
+            return _read(folder / "expected.json").get("snapshot", snapshot) == snapshot
+        except (OSError, ValueError, AttributeError):
+            return True
+    folders = [f for f in sorted((root / "builds").glob("build-*")) if in_state(f)] \
+        if (root / "builds").is_dir() else []
     if not folders:
         return None
 
@@ -347,6 +418,10 @@ def judge(step, folder, report, error, states):
         value["ok"] = bool(report.get("state") == name and not error and registered)
         if step == "make_f" and registered:
             value["summary"] += " · kopija " + states[name]["snapshot"]
+            differences = states[name].get("differences_from_a")
+            if differences is not None:
+                value["summary"] += " · versijos " + ("sutampa su A" if not differences
+                                                      else "skiriasi nuo A: " + ", ".join(differences))
     elif step in {"eicar_realtime", "eicar_custom"}:
         sources = sorted({str(e.get("source")) for e in (report.get("records") or {}).get("events", [])})
         trigger = {"write": "po įrašymo", "read": "atidarius", "copy": "tik nukopijavus"}.get(
@@ -480,8 +555,7 @@ class ResearchSession:
             ("register_a", not a), ("eicar_realtime", bool(a)), ("av_control", bool(a and calibrated)),
             ("make_f", bool(a and not f)), ("eicar_custom", bool(f)), ("yara_control", bool(f)),
             ("functionality_control", bool(f)),
-            # The toolchain snapshot is the operator's own state; it needs only a connected session.
-            ("build_control", True)) if ready]
+            ("build_control", bool(f)), ("code_original", bool(f))) if ready]
 
     def worker(self):
         while True:
@@ -544,13 +618,32 @@ class ResearchSession:
         elif step == "build_control":
             source = _write_fixed(aegis.external_path(self.workspace) / "research-lab" / "inputs" / "control-build.c",
                                   BUILD_SOURCE)
-            self.lab.control_rebuild(source, snapshot=TOOLCHAIN_SNAPSHOT)
+            self.lab.control_rebuild(source)
+        elif step == "code_original":
+            self.check_code_original(inputs)
         elif step == "functionality_control":
             self.lab.functionality(inputs["card"], [(k, programs[k]["path"], programs[k]["workdir"])
                                                     for k in ("baseline", "variant")])
         result = step_results(self.workspace)[1].get(step, {})
         self.log(title + ": " + str(result.get("summary", "baigta"))
                  + (" — sutampa su laukiamu." if result.get("ok") else " — NESUTAMPA su laukiamu, peržiūrėk."))
+
+    def check_code_original(self, inputs):
+        """Build the original control program in state F and run it under its card; the expectation comes first."""
+        import code_control
+        folder = code_folder(self.lab.root)
+        (folder / "original.c").write_bytes(code_control.ORIGINAL.encode("utf-8"))
+        write_json(folder / "card.json", code_control.CARD)
+        write_json(folder / "expected.json", {
+            "written_at_utc": datetime.now(timezone.utc).isoformat(), "before_any_build": True,
+            "source_sha256": aegis.digest(folder / "original.c"), "card_sha256": aegis.digest(folder / "card.json"),
+            "expected": {"compiled": True, "machine": "AMD64", "functionality": "PASS", "state": ["F"],
+                         "snapshot": [self.lab.state("F")["snapshot"]], "realtime_protection": [False]}})
+        control = code_control.CodeControl(
+            self.lab, folder / "code", original=folder / "original.c", card=folder / "card.json",
+            work_base=PureWindowsPath(inputs["programs"]["baseline"]["workdir"]).parent.parent.parent)
+        control.build_original()
+        control.check_original()
 
     def run_rehearsal(self, phase):
         import rehearsal_run

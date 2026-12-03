@@ -116,7 +116,7 @@ html,body{overscroll-behavior:none}
 .vm-power{display:flex;align-items:center;gap:14px;text-align:left}
 .vm-power svg{color:#9ba3be}.vm-power.on svg{color:#83d6b6}
 .vm-power strong{display:block;font-size:16px;font-weight:600}.vm-power span{display:block;font-size:12px;color:#9ba3be;margin-top:2px}
-.vm-tiles{width:100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.vm-tiles{width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .vm-tile{display:flex;flex-direction:column;align-items:center;gap:4px;padding:14px 10px;border-radius:10px;background:#1e2234;border:1px solid transparent;font-size:13px}
 .vm-tile .muted{font-size:11px}
 .vm-key{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;margin-bottom:4px;background:#2b2844;color:#d0c5ff;font-weight:700;font-size:13px;letter-spacing:.5px}

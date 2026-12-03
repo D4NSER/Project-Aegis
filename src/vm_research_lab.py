@@ -1,8 +1,8 @@
 """Host side of the stage-3 laboratory controls: one cold VM cycle per check.
 
 Every check starts from a named cold snapshot: state A (real-time protection
-on) for AV checks, state F (off) for YARA and functionality. The host copies
-a small kit and the selected files into the guest, runs one action of
+on) for AV checks, state F (off, with the MSVC Build Tools) for builds, YARA
+and functionality. The host copies a small kit and the selected files into the guest, runs one action of
 `guest_research_lab.py`, keeps the report outside the VM, then shuts the
 guest down and reverts the snapshot. At the next boot the host proves that
 the previous kit is gone before any new work starts. Checks that read
@@ -22,7 +22,6 @@ import hashlib
 import json
 from pathlib import Path, PureWindowsPath
 import re
-import secrets
 import subprocess
 import sys
 import time
@@ -38,7 +37,11 @@ from fusion_control import ManualBootRequired
 SOURCES = ("aegis.py", "control_workspace.py", "guest_control.py", "guest_scanners.py",
            "guest_research_scan.py", "guest_research_lab.py")
 STATE_OF = {"eicar_realtime": "A", "av": "A", "eicar_custom": "F", "yara": "F", "candidate": "F",
-            "functionality": "F"}
+            "functionality": "F", "build": "F"}
+# The one active state F is made from the operator's MSVC copy of state A, so builds, functionality and
+# YARA share it. The first state F (states/F.json, without a compiler) stays as earlier runs recorded it.
+STATE_RECORDS = {"A": "A", "F": "F-MSVC"}
+F_BASE, F_SNAPSHOT = "Aegis-A-MSVC-x64", "Aegis-F-MSVC-x64"
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 REPORT_LIMIT = 4 * 1024 * 1024
 CSV_LIMIT = 128 * 1024 * 1024
@@ -92,6 +95,42 @@ def snapshot_name(value):
     return value
 
 
+def load_state(lab_root, name):
+    """The active registered state, or None; state F is never replaced by its earlier record."""
+    path = Path(lab_root) / "states" / (STATE_RECORDS[name] + ".json")
+    if not path.is_file():
+        return None
+    record = read_json(path)
+    if record.get("state") != name or (name == "F" and record.get("snapshot") != F_SNAPSHOT):
+        raise ValueError("State record mismatch: " + name)
+    snapshot_name(record["snapshot"])
+    return record
+
+
+def state_identity(record):
+    """What a frozen plan keeps of a state, so a later phase cannot use another one."""
+    return {key: record[key] for key in ("state", "snapshot", "probe_cycle", "probe_sha256")}
+
+
+def state_versions(record):
+    """The versions that matter for comparing two states of the method."""
+    defender, windows = record.get("defender") or {}, record.get("windows") or {}
+    return {"defender_engine": defender.get("AMEngineVersion"), "defender_product": defender.get("AMProductVersion"),
+            "defender_signatures": defender.get("AntivirusSignatureVersion"),
+            "windows": str(windows.get("CurrentBuild")) + "." + str(windows.get("UBR")),
+            "vmware_tools": (record.get("vmware_tools") or {}).get("version")}
+
+
+def check_observed_state(report, state):
+    """The guest's own Defender reading, before and after the work, must be the state the cycle was for."""
+    scan = guest_research_lab.scan
+    before, after = report.get("defender_before"), report.get("defender_after")
+    if report.get("expected_state") != state or not scan.state_matches(before, state) \
+            or not scan.state_matches(after, state) or not scan.versions_stable(before, after):
+        raise ValueError("The guest's observed state is not the requested state " + state + ": "
+                         + json.dumps({"before": before, "after": after}))
+
+
 def restore_verified(cycle):
     """True when a restore proof was taken on a boot of the snapshot this cycle reverted to."""
     reverted = Path(cycle) / "reverted.json"
@@ -109,6 +148,9 @@ def check_build_cycle(cycle, report, request, *, compiled_only=True):
     errors) unless `compiled_only` asks for a built file.
     """
     output = report.get("output") or {}
+    # Builds of the first toolchain control carried no state: their requests do not name one.
+    if "expected_state" in request:
+        check_observed_state(report, request["expected_state"])
     # Reports written before failed builds were returned carry no `compiled`: they were built files.
     compiled = report.get("compiled", True if report.get("exit_code") == 0 and report.get("output") else None)
     exit_code = report.get("exit_code")
@@ -235,22 +277,18 @@ class ResearchLab:
 
     # --- registry of cold states -------------------------------------------------
     def state(self, name):
-        path = self.root / "states" / (name + ".json")
-        if not path.is_file():
+        record = load_state(self.root, name)
+        if record is None:
             raise ValueError("State " + name + " is not registered yet")
-        record = read_json(path)
-        if record.get("state") != name:
-            raise ValueError("State record mismatch: " + name)
-        snapshot_name(record["snapshot"])
         return record
 
-    def _register(self, name, snapshot, probe_cycle, report, note):
-        path = self.root / "states" / (name + ".json")
+    def _register(self, name, snapshot, probe_cycle, report, note, **more):
+        path = self.root / "states" / (STATE_RECORDS[name] + ".json")
         write_json(path, {"schema": 1, "kind": "lab_state", "state": name, "snapshot": snapshot,
                           "registered_at_utc": now(), "probe_cycle": probe_cycle.name,
                           "probe_sha256": digest(probe_cycle / "report.json"), "defender": report["defender"],
                           "windows": report.get("windows"), "vmware_tools": report.get("vmware_tools"),
-                          "realtime_policy": report.get("realtime_policy"), "note": note})
+                          "realtime_policy": report.get("realtime_policy"), "note": note, **more})
         return read_json(path)
 
     # --- VM lifecycle ------------------------------------------------------------
@@ -467,42 +505,53 @@ class ResearchLab:
         return self._register("A", snapshot, cycle, report, "Existing prepared baseline; real-time protection on")
 
     def make_f(self, attempts=3):
-        if (self.root / "states" / "F.json").exists():
+        """Make the active state F from the MSVC copy of state A; earlier states and copies are left as they are."""
+        record = self.root / "states" / (STATE_RECORDS["F"] + ".json")
+        if record.exists():
             raise ValueError("State F is already registered")
-        base = self.state("A")
+        a = self.state("A")
         try:
-            self.boot(base["snapshot"], desktop=True)
-            return self._make_f(base, attempts)
+            self.boot(F_BASE, desktop=True)
+            return self._make_f(a, attempts)
         except BaseException as exc:
             # Until the F snapshot exists, a cancel or failure discards the operator's changes.
-            if not (self.root / "states" / "F.json").exists():
+            if not record.exists():
                 try:
                     for cycle in self.root.glob("cycles/cycle-*"):
                         if not (cycle / "cycle.json").is_file():
                             continue  # a preparation that failed before its record was written
-                        record = read_json(cycle / "cycle.json")
-                        if (record["action"] == "probe" and record["state"] == "F"
+                        probe = read_json(cycle / "cycle.json")
+                        if (probe["action"] == "probe" and probe["snapshot"] == F_BASE
                                 and not (cycle / "finished.json").exists() and not list(cycle.glob("error-*.json"))):
                             write_json(cycle / ("error-" + uuid.uuid4().hex[:8] + ".json"),
                                        {"at_utc": now(), "error_type": type(exc).__name__,
                                         "message": str(exc)[:2000]})
                 finally:
                     # The restore must not depend on the error record being written.
-                    self.abandon(base["snapshot"])
+                    self.abandon(F_BASE)
             raise
 
-    def _make_f(self, base, attempts):
+    def _probe_in_place(self, state):
+        """Probe the running copy and remove the probe's kit, so nothing of it reaches a snapshot."""
+        cycle, kit, _, _, uploads = self.prepare("probe", {}, {}, state=state, snapshot=F_BASE)
+        self.upload(kit, uploads)
+        report = self.execute("probe", cycle, kit, None)
+        script = "Remove-Item -LiteralPath '" + str(kit).replace("'", "''") + "' -Recurse -Force"
+        encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+        self.connection.run(POWERSHELL, "-NoLogo -NoProfile -NonInteractive -EncodedCommand " + encoded)
+        if self.connection.exists(str(kit)):
+            raise ValueError("The probe kit could not be removed before the snapshot")
+        return cycle, report
+
+    def _make_f(self, a, attempts):
+        # The copy's own state is recorded before anything is changed in it.
+        base_cycle, base_report = self._probe_in_place("A")
+        self._check_probe(base_report, "A")
+        write_json(base_cycle / "finished.json", {"finished_at_utc": now(), "probe_kit_removed": True,
+                                                  "report_sha256": digest(base_cycle / "report.json")})
         self.prompt(STATE_F_STEPS + "\n")
         for attempt in range(1, attempts + 1):
-            # Each probe's kit is removed before the snapshot or the next attempt.
-            cycle, kit, _, _, uploads = self.prepare("probe", {}, {}, state="F", snapshot=base["snapshot"])
-            self.upload(kit, uploads)
-            report = self.execute("probe", cycle, kit, None)
-            script = "Remove-Item -LiteralPath '" + str(kit).replace("'", "''") + "' -Recurse -Force"
-            encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-            self.connection.run(POWERSHELL, "-NoLogo -NoProfile -NonInteractive -EncodedCommand " + encoded)
-            if self.connection.exists(str(kit)):
-                raise ValueError("The probe kit could not be removed before the snapshot")
+            cycle, report = self._probe_in_place("F")
             try:
                 self._check_probe(report, "F")
                 break
@@ -512,14 +561,19 @@ class ResearchLab:
                 if attempt == attempts:
                     raise
                 self.prompt("Realaus laiko apsauga dar įjungta. Patikrink žingsnius ir spausk Enter… ")
-        name = "Aegis-StateF-" + secrets.token_hex(8)
         self.connection.shutdown()
-        self.connection.create_cold_snapshot(name)
-        self.booted = None
+        self.connection.create_cold_snapshot(F_SNAPSHOT)
+        self.booted = self.copy = None
         write_json(cycle / "finished.json", {"finished_at_utc": now(), "report_sha256": digest(cycle / "report.json"),
-                                             "snapshot_created": name, "probe_kit_removed": True})
-        return self._register("F", name, cycle, report,
-                              "Operator turned off Tamper Protection and real-time protection by policy")
+                                             "snapshot_created": F_SNAPSHOT, "probe_kit_removed": True})
+        versions = {"A": state_versions(a), "base": state_versions(base_report), "F": state_versions(report)}
+        return self._register("F", F_SNAPSHOT, cycle, report,
+                              "Operator turned off Tamper Protection and real-time protection by policy",
+                              base={"snapshot": F_BASE, "state": "A", "probe_cycle": base_cycle.name,
+                                    "probe_sha256": digest(base_cycle / "report.json"),
+                                    "defender": base_report["defender"]},
+                              versions=versions, differences_from_a=sorted(
+                                  key for key in versions["A"] if versions["A"][key] != versions["F"][key]))
 
     @staticmethod
     def _check_probe(report, state):
@@ -584,8 +638,8 @@ class ResearchLab:
         return self.cycle("yara", request, files, check=check)
 
     # --- control recompilation ----------------------------------------------------
-    def build(self, source, *, snapshot, source_sha256, rebuild_id=None, run_id=None, compiled_only=True):
-        """One x64 build of a frozen source copy in the toolchain snapshot; the output comes back to the Mac.
+    def build(self, source, *, source_sha256, rebuild_id=None, run_id=None, compiled_only=True):
+        """One x64 build of a frozen source copy in state F; the output comes back to the Mac.
 
         `rebuild_id` ties the cycle to a control recompilation, `run_id` to a
         rehearsal run. With `compiled_only=False` a compile failure is returned
@@ -596,7 +650,8 @@ class ResearchLab:
             raise ValueError("The frozen source copy changed after the expectation was written")
         request = {"kind": "control_build", "rebuild_id": rebuild_id, "source": "files/control.c",
                    "source_sha256": source_sha256, "build_tools": BUILD_TOOLS, "host_target": "arm64_amd64",
-                   "settings": BUILD_SETTINGS, "timeout_seconds": BUILD_GUEST_SECONDS}
+                   "settings": BUILD_SETTINGS, "timeout_seconds": BUILD_GUEST_SECONDS,
+                   "expected_state": STATE_OF["build"]}
         if run_id:
             request["run_id"] = run_id
 
@@ -608,11 +663,10 @@ class ResearchLab:
                 raise ValueError("The build output is not in the fixed build folder")
             self.connection.copy_from(str(expected), cycle / "control.exe")
 
-        return self.cycle("build", request, {"files/control.c": source}, state="A", snapshot=snapshot,
-                          fetch=fetch, check=lambda cycle, report: check_build_cycle(
-                              cycle, report, request, compiled_only=compiled_only))
+        return self.cycle("build", request, {"files/control.c": source}, fetch=fetch, check=lambda cycle, report:
+                          check_build_cycle(cycle, report, request, compiled_only=compiled_only))
 
-    def control_rebuild(self, source, *, snapshot):
+    def control_rebuild(self, source):
         """Build the same source twice, each from a fresh restore, and compare the two outputs.
 
         The source is copied into the comparison folder together with the
@@ -620,7 +674,7 @@ class ResearchLab:
         folder appears only once both are written. The verdict is recomputed
         from the two cycles by `rebuild_verdict`.
         """
-        snapshot_name(snapshot)
+        snapshot = self.state(STATE_OF["build"])["snapshot"]
         source = aegis.external_path(source)
         builds = self.root / "builds"
         builds.mkdir(exist_ok=True)
@@ -636,7 +690,7 @@ class ResearchLab:
         folder = builds / name
         pending.rename(folder)
         expected = read_json(folder / "expected.json")
-        cycles = [self.build(folder / "control.c", snapshot=snapshot, rebuild_id=name,
+        cycles = [self.build(folder / "control.c", rebuild_id=name,
                              source_sha256=expected["source_sha256"])[0] for _ in range(2)]
         value = rebuild_verdict(self.root, folder, [cycle.name for cycle in cycles])
         write_json(folder / "result.json", {"schema": 1, "kind": "control_rebuild", "recorded_at_utc": now(),
@@ -703,11 +757,8 @@ class ResearchLab:
                 raise ValueError("Candidate results do not belong to this rule text")
         return self.cycle("candidate", request, self._request_files(request, sources), check=check)
 
-    def functionality(self, card_path, runs, *, snapshot=None, state=None):
-        """`runs`: [(sample_id, host path, guest work directory)] judged by one card.
-
-        By default in state F; a named snapshot and its state can be given
-        (the code control runs in the toolchain snapshot, state A)."""
+    def functionality(self, card_path, runs):
+        """`runs`: [(sample_id, host path, guest work directory)] judged by one card, in state F."""
         card = json.loads(aegis.external_path(card_path).read_text(encoding="utf-8"))
         card_hash = functionality_card.card_sha256(card)
         if not runs:
@@ -719,7 +770,7 @@ class ResearchLab:
             files[item["path"]] = source
         request = {"card": card, "card_sha256": card_hash, "files": items,
                    "procmon": str(PureWindowsPath(self.tools["guest_root"]) / "Procmon64a.exe"),
-                   "procmon_sha256": self.tools["procmon_sha256"]}
+                   "procmon_sha256": self.tools["procmon_sha256"], "expected_state": STATE_OF["functionality"]}
 
         def fetch(cycle, kit, report):
             if report.get("csv"):
@@ -729,8 +780,11 @@ class ResearchLab:
                     raise ValueError("Process Monitor export changed in transport")
 
         results = []
-        cycle, _ = self.cycle("functionality", request, files, state=state, snapshot=snapshot, fetch=fetch,
-                              check=lambda folder, report: results.extend(self.evaluate(folder, card, items, report)))
+
+        def check(folder, report):
+            check_observed_state(report, request["expected_state"])
+            results.extend(self.evaluate(folder, card, items, report))
+        cycle, _ = self.cycle("functionality", request, files, fetch=fetch, check=check)
         return cycle, results
 
     @staticmethod

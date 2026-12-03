@@ -21,7 +21,7 @@ import guest_research_scan as grs
 import rehearsal_run
 import run_guard
 import vm_research_lab
-from test_research_lab import FakeMonitorLab, FakeVM, LOCAL, key
+from test_research_lab import ACTIVE_F, FakeMonitorLab, FakeVM, LOCAL, TOOLCHAIN, in_f, key
 from test_research_scan import FakeSystem, STATE_A, STATE_F
 
 OLD = "1" * 32
@@ -103,20 +103,23 @@ class RehearsalTests(unittest.TestCase):
             programs[name] = {"path": str(path), "workdir": "C:\\Lab\\AegisLabKit-x\\work-" + OLD + "\\runs\\" + name}
         self.inputs = {"snapshot": SNAPSHOT, "tools": TOOLS, "programs": programs}
         self.state = STATE_A
-        self.vm = FakeVM([SNAPSHOT, rehearsal_run.CODE_ENVIRONMENT["snapshot"]], self.answer)
+        self.vm = FakeVM([SNAPSHOT, TOOLCHAIN], self.answer)
         self.builds = []
         self.guest = base / "guest"
         self.guest.mkdir()
         self.lab = vm_research_lab.ResearchLab(self.vm, self.panel, username="AegisLab", credential="x",
-                                               tools=TOOLS, prompt=lambda m: None, progress=lambda m: None,
+                                               tools=TOOLS, prompt=self.operator, progress=lambda m: None,
                                                poll_seconds=0, wait_limit=5)
         self.lab.register_a(SNAPSHOT)
-        self.state = STATE_F
         self.lab.make_f()
         self.run = rehearsal_run.RehearsalRun(self.panel, self.inputs)
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def operator(self, message):
+        if "Tamper Protection" in message:
+            self.state = STATE_F
 
     def local(self, kit, relative, name):
         target = self.guest / name
@@ -160,14 +163,14 @@ class RehearsalTests(unittest.TestCase):
                       "compiler": {"name": "MSVC cl.exe (HostARM64, x64 target)", "version": "19.44.35230",
                                    "sha256": "e" * 64}}
             if b"write_markers" in source:  # the link step cannot resolve the undeclared function
-                return {**report, "exit_code": 2, "compiled": False, "output": None,
-                        "errors": ["control.obj : error LNK2019: unresolved external symbol write_markers"]}
+                return in_f({**report, "exit_code": 2, "compiled": False, "output": None,
+                             "errors": ["control.obj : error LNK2019: unresolved external symbol write_markers"]})
             vm.mkdir(folder)
             output = built_program(source)
             vm.fs[key(folder + r"\control.exe")] = output
-            return {**report, "exit_code": 0, "compiled": True, "errors": [],
-                    "output": {"path": folder + r"\control.exe", "sha256": hashlib.sha256(output).hexdigest(),
-                               "bytes": len(output), "machine": "AMD64"}}
+            return in_f({**report, "exit_code": 0, "compiled": True, "errors": [],
+                         "output": {"path": folder + r"\control.exe", "sha256": hashlib.sha256(output).hexdigest(),
+                                    "bytes": len(output), "machine": "AMD64"}})
         if action == "functionality":
             procmon = self.guest / "Procmon64a.exe"
             procmon.write_bytes(b"inert procmon stand-in")
@@ -180,7 +183,7 @@ class RehearsalTests(unittest.TestCase):
             report = lab.functionality(FakeCodeLab([STATE_F]), request["card"], runs, procmon=procmon,
                                        procmon_sha256=lab.sha256(procmon), work=folder)
             vm.fs[key(kit + "\\work\\" + report["csv"])] = (folder / report["csv"]).read_bytes()
-            return {**report, "run_id": request["run_id"]}
+            return in_f({**report, "run_id": request["run_id"]})
         raise AssertionError(action)
 
     def whole_run(self):
@@ -208,18 +211,23 @@ class RehearsalTests(unittest.TestCase):
             checked |= {report["sample_id"]} if report["kind"] == "av_check" else {f["sample_id"] for f in report["files"]}
         self.assertEqual(checked, {"C1", "CB1", "E1", "E1-v1", "EB1"})
         control = json.loads((self.run.root / "model-control.json").read_text())
-        # The code control (operator decision): built and run in the toolchain snapshot, recorded as state A.
+        # The code control was built and run in the active state F, as the guest itself reported in every cycle.
         self.assertEqual((control["rule"]["passed"], control["code"]["outcome"], control["model_ready"]),
                          (True, "ACCEPTED", True))
-        self.assertEqual(control["code"]["environment"], rehearsal_run.CODE_ENVIRONMENT)
         builds = control["code_checks"]["builds"]
         self.assertEqual(sorted(builds), ["original", "variant-1", "variant-2"])
         self.assertEqual((builds["variant-1"]["compiled"], builds["variant-1"]["errors"][0][:20]),
                          (False, "control.obj : error "))
         self.assertTrue(builds["variant-2"]["compiled"] and builds["variant-2"]["sha256"] != builds["original"]["sha256"])
-        self.assertEqual(control["code_checks"]["functionality"]["original"], "PASS")
+        runs = control["code_checks"]["functionality"]
+        # The original is checked alone before the model is asked, then beside the accepted version.
+        self.assertEqual([{k: v["status"] for k, v in r["results"].items()} for r in runs],
+                         [{"original": "PASS"}, {"original": "PASS", "variant-2": "PASS"}])
+        for item in (*builds.values(), *runs):
+            self.assertEqual((item["environment"]["snapshot"], item["environment"]["state"],
+                              item["environment"]["defender"]["RealTimeProtectionEnabled"]), (ACTIVE_F, "F", False))
         plan = json.loads((self.run.root / "plan.json").read_text())
-        self.assertEqual(plan["code_control_environment"]["state"], "A")
+        self.assertEqual({k: v["snapshot"] for k, v in plan["states"].items()}, {"A": SNAPSHOT, "F": ACTIVE_F})
         self.assertIn("plan/code-original.c", plan["hashes"])
         records = rehearsal_run.generation_log.GenerationLog(self.run.root / "model" / "log", create=False).records()
         self.assertEqual([(r["task"], r["outcome"], r["repairs"], r["artifacts"]["turn_statuses"]) for r in records],
@@ -299,27 +307,39 @@ class RehearsalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "frozen plan changed"):
             self.run.model_control(self.lab)
 
-    def test_a_previous_plan_can_finish_with_its_original_expectations(self):
+    def test_the_original_program_is_checked_in_f_from_the_app(self):
+        import research_session
+        session = research_session.ResearchSession(self.panel, {"guest_username": "AegisLab"})
+        session.lab = self.lab
+        session.check_code_original(self.inputs)
+        result = research_session.step_results(self.panel)[1]["code_original"]
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["details"]["observed"], {
+            "compiled": True, "machine": "AMD64", "functionality": "PASS", "state": ["F"], "snapshot": [ACTIVE_F],
+            "realtime_protection": [False]})
+        self.assertIn("MSVC 19.44.35230", result["summary"])
+        self.assertIn("pagal kortelę PASS", result["summary"])
+        # The shown outcome rests on the cycles' validated reports, not on the summary file alone.
+        (folder,) = (self.panel / "research-lab" / "code-checks").iterdir()
+        checks = json.loads((folder / "code" / "checks.json").read_text())
+        report = self.panel / "research-lab" / "cycles" / checks["functionality"][0]["cycle"] / "report.json"
+        report.write_text(report.read_text() + " ")
+        result = research_session.step_results(self.panel)[1]["code_original"]
+        self.assertFalse(result["ok"])
+        self.assertIn("nepatvirtintas", result["summary"])
+
+    def test_a_run_uses_only_the_states_its_plan_was_frozen_with(self):
         self.run.prepare_plan()
-        plan_path, expected_path = (self.run.root / name for name in ("plan.json", "expected.json"))
-        plan, expected = (json.loads(path.read_text()) for path in (plan_path, expected_path))
-        expected.pop("code_control")
-        expected["model_control"]["code"] = "NOT_RUN_TOOLCHAIN_NOT_CHOSEN"
-        expected["costs"].pop("code_control")
-        expected_path.write_text(json.dumps(expected))
-        plan["hashes"]["expected.json"] = rehearsal_run.aegis.digest(expected_path)
-        plan.pop("code_control_environment")
-        plan["protocol_version"] = "rehearsal-2026-11-28"
-        plan_path.write_text(json.dumps(plan))
-        for phase, args in (("model_control", (self.lab,)), ("functionality", (self.lab,)),
-                            ("calibration_av", (self.lab, 10)), ("rules", (self.lab,)),
-                            ("final_av", (self.lab, 10)), ("final_yara", (self.lab,))):
-            getattr(self.run, phase)(*args)
-        result, comparison = self.run.accounting()
-        self.assertEqual(result["protocol_version"], "rehearsal-2026-11-28")
-        self.assertEqual(len(comparison), 10)
-        self.assertTrue(all(item["same"] for item in comparison.values()))
-        self.assertEqual(self.builds, [])
+        record = self.panel / "research-lab" / "states" / "F-MSVC.json"
+        kept = record.read_text()
+        record.write_text(json.dumps({**json.loads(kept), "probe_cycle": "cycle-another"}))
+        with self.assertRaisesRegex(ValueError, "not the ones the plan was frozen with"):
+            self.run.model_control(self.lab)
+        record.unlink()
+        with self.assertRaisesRegex(ValueError, "not the ones the plan was frozen with"):
+            self.run.functionality(self.lab)
+        with self.assertRaisesRegex(ValueError, "Register states A and F"):
+            rehearsal_run.RehearsalRun(self.panel / "other", self.inputs).prepare_plan()
 
     def test_model_control_resumes_after_a_build_or_summary_failure(self):
         self.run.prepare_plan()

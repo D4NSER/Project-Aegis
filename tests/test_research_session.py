@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
 import research_session
 from desktop_backend import DesktopBackend
-from test_research_lab import FakeVM, LOCAL, STATE_A, STATE_F
+from test_research_lab import ACTIVE_F, FakeVM, LOCAL, STATE_A, STATE_F, TOOLCHAIN, register_states
 
 SNAPSHOT = "Aegis-Inert-" + "5" * 16
 TOKEN = "c" * 32
@@ -124,15 +124,14 @@ class SessionTests(unittest.TestCase):
         view = self.settle()
         self.assertTrue(view["connected"])
         self.assertNotIn("fixture", json.dumps(view))
-        # The recompile control runs on the operator's toolchain snapshot, so it is open once connected.
-        self.assertEqual(self.allowed(), ["register_a", "build_control"])
+        self.assertEqual(self.allowed(), ["register_a"])
         with self.assertRaisesRegex(ValueError, "neprieinamas"):
             self.session.submit("step", "av_control")
         self.session.submit("step", "register_a")
         view = self.settle()
         self.assertTrue(view["steps"][0]["result"]["ok"], view["status"])
         self.assertIn("sutampa su laukiamu", view["status"])
-        self.assertEqual(self.allowed(), ["eicar_realtime", "make_f", "build_control"])
+        self.assertEqual(self.allowed(), ["eicar_realtime", "make_f"])
         # The real-time control needs the lab desktop: the session waits for the operator.
         self.session.submit("step", "eicar_realtime")
         view = self.settle(waiting=True)
@@ -205,7 +204,7 @@ class SessionTests(unittest.TestCase):
         view = self.settle()
         self.assertIn("Nepavyko", view["status"])
         self.assertFalse(view["steps"][0]["result"]["ok"])
-        self.assertEqual(self.allowed(), ["register_a", "build_control"])
+        self.assertEqual(self.allowed(), ["register_a"])
 
 
 class FusionStartTests(unittest.TestCase):
@@ -272,6 +271,7 @@ class OutcomeTests(unittest.TestCase):
 
     def test_a_rehearsal_cycle_does_not_replace_a_standalone_control(self):
         panel = Path(self.temp.name) / "panel"
+        register_states(panel, SNAPSHOT)
         cycles = panel / "research-lab" / "cycles"
         for action, step, request in (
             ("av", "av_control", {"run_id": "run-rehearsal"}),
@@ -282,11 +282,44 @@ class OutcomeTests(unittest.TestCase):
             with self.subTest(action=action):
                 standalone = cycles / ("cycle-control-" + action)
                 rehearsal = cycles / ("cycle-rehearsal-" + action)
-                write(standalone / "cycle.json", {"action": action, "started_at_utc": "2026-11-28T10:00:00Z"})
-                write(rehearsal / "cycle.json", {"action": action, "started_at_utc": "2026-11-28T11:00:00Z"})
+                place = {"state": "A", "snapshot": SNAPSHOT} if action == "av" else {"state": "F", "snapshot": ACTIVE_F}
+                write(standalone / "cycle.json", {"action": action, "started_at_utc": "2026-11-28T10:00:00Z", **place})
+                write(rehearsal / "cycle.json", {"action": action, "started_at_utc": "2026-11-28T11:00:00Z", **place})
                 write(rehearsal / "request.json", request)
                 _, results = research_session.step_results(panel)
                 self.assertEqual(standalone.name, results[step]["cycle"])
+
+
+    def test_results_of_an_earlier_state_f_are_not_shown_as_current(self):
+        panel = Path(self.temp.name) / "panel"
+        root = panel / "research-lab"
+        old = "Aegis-StateF-" + "8" * 16
+        write(root / "states" / "F.json", {"state": "F", "snapshot": old})
+        write(root / "cycles" / "cycle-old" / "cycle.json",
+              {"action": "eicar_custom", "started_at_utc": "2026-11-28T10:00:00Z", "state": "F", "snapshot": old})
+        write(root / "builds" / "build-old" / "expected.json",
+              {"written_at_utc": "2026-11-29T10:00:00+00:00", "snapshot": TOOLCHAIN})
+        states, results = research_session.step_results(panel)
+        self.assertEqual((states, results), ({"A": None, "F": None}, {}))
+        register_states(panel, SNAPSHOT)
+        states, results = research_session.step_results(panel)
+        self.assertEqual(states["F"]["snapshot"], ACTIVE_F)
+        self.assertNotIn("eicar_custom", results)
+        self.assertNotIn("build_control", results)
+        write(root / "cycles" / "cycle-new" / "cycle.json",
+              {"action": "eicar_custom", "started_at_utc": "2026-11-27T10:00:00Z", "state": "F", "snapshot": ACTIVE_F})
+        self.assertEqual(research_session.step_results(panel)[1]["eicar_custom"]["cycle"], "cycle-new")
+
+    def test_making_f_is_shown_from_its_own_probe_not_the_base_copys(self):
+        panel = Path(self.temp.name) / "panel"
+        register_states(panel, SNAPSHOT)
+        for name, state, at in (("cycle-base", "A", "12:00"), ("cycle-F-MSVC", "F", "12:05")):
+            write(panel / "research-lab" / "cycles" / name / "cycle.json",
+                  {"action": "probe", "started_at_utc": "2026-12-03T" + at + ":00Z", "state": state, "snapshot": TOOLCHAIN})
+        (panel / "research-lab" / "states" / "F-MSVC.json").unlink()
+        self.assertEqual(research_session.step_results(panel)[1]["make_f"]["cycle"], "cycle-F-MSVC")
+        (panel / "research-lab" / "states" / "A.json").unlink()
+        self.assertNotIn("register_a", research_session.step_results(panel)[1])
 
 
 class BackendTests(unittest.TestCase):

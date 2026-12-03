@@ -9,6 +9,7 @@ import base64
 import json
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -25,6 +26,7 @@ from test_research_scan import FakeSystem, NOW, STATE_A, STATE_F
 
 LOCAL = r"C:\Lab\AppData\Local"
 TOOLS = {"guest_root": LOCAL + r"\AegisLabKit-" + "d" * 32, "yara_sha256": "a" * 64, "procmon_sha256": "b" * 64}
+TOOLCHAIN, ACTIVE_F = "Aegis-A-MSVC-x64", "Aegis-F-MSVC-x64"  # the copy state F is made from, and state F
 PYTHON = LOCAL + r"\Programs\Python\Python314-arm64\python.exe"
 
 
@@ -62,6 +64,22 @@ class FakeLab(FakeSystem):
         self.written.append(str(path))
         Path(path).write_bytes(lab.EICAR)
         return None
+
+
+def in_f(report, **changes):
+    """What the guest adds to a build or functionality report it made in state F."""
+    return {**report, "expected_state": "F", "defender_before": dict(STATE_F), "defender_after": dict(STATE_F),
+            **changes}
+
+
+def register_states(panel, a="Aegis-Inert-" + "5" * 16):
+    """Registered states A and F as a finished make_f leaves them, for tests that start after it."""
+    folder = Path(panel) / "research-lab" / "states"
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, state, snapshot in (("A", "A", a), ("F-MSVC", "F", ACTIVE_F)):
+        (folder / (name + ".json")).write_text(json.dumps({
+            "schema": 1, "kind": "lab_state", "state": state, "snapshot": snapshot, "probe_cycle": "cycle-" + name,
+            "probe_sha256": "0" * 64, "defender": {}, "windows": {}}))
 
 
 def record(path, source, event_id=1117):
@@ -371,10 +389,10 @@ class HostLabTests(unittest.TestCase):
         self.workspace = Path(self.temp.name) / "panel"
         self.workspace.mkdir()
         self.state = STATE_A
-        self.vm = FakeVM(["Aegis-Inert-" + "5" * 16], self.answer)
+        self.vm = FakeVM(["Aegis-Inert-" + "5" * 16, TOOLCHAIN], self.answer)
         self.prompts = []
         self.lab = vm_research_lab.ResearchLab(self.vm, self.workspace, username="AegisLab", credential="x",
-                                               tools=TOOLS, prompt=self.prompts.append, progress=lambda m: None,
+                                               tools=TOOLS, prompt=self.turn_off, progress=lambda m: None,
                                                poll_seconds=0, wait_limit=5)
         self.sample = Path(self.temp.name) / "baseline.exe"
         self.sample.write_bytes(b"inert sample stand-in")
@@ -412,8 +430,14 @@ class HostLabTests(unittest.TestCase):
             report = lab.functionality(FakeMonitorLab([STATE_F]), request["card"], runs, procmon=procmon,
                                        procmon_sha256=lab.sha256(procmon), work=folder)
             vm.fs[key(kit + "\\work\\" + report["csv"])] = (folder / report["csv"]).read_bytes()
-            return {**report, "run_id": request["run_id"]}
+            return in_f({**report, "run_id": request["run_id"]})
         raise AssertionError(action)
+
+    def turn_off(self, message):
+        """The operator's part of make_f: protection goes off when the steps ask for it."""
+        self.prompts.append(message)
+        if "Tamper Protection" in message:
+            self.state = STATE_F
 
     def register(self):
         return self.lab.register_a("Aegis-Inert-" + "5" * 16)
@@ -445,7 +469,6 @@ class HostLabTests(unittest.TestCase):
 
     def test_a_boot_of_another_snapshot_is_no_restore_proof(self):
         self.register()
-        self.state = STATE_F
         record = self.lab.make_f()
         self.lab.probe("F")  # reverted to F
         f_cycle = max(self.workspace.glob("research-lab/cycles/cycle-*"), key=lambda p: p.stat().st_mtime_ns)
@@ -546,7 +569,7 @@ class HostLabTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.lab.make_f()
             self.assertFalse(self.vm.on)
-            self.assertEqual(self.vm.calls[-1], "revert:Aegis-Inert-" + "5" * 16)
+            self.assertEqual(self.vm.calls[-1], "revert:" + TOOLCHAIN)
         finally:
             vm_research_lab.write_json = original_write
 
@@ -559,13 +582,13 @@ class HostLabTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "atšauktas"):
             self.lab.make_f()
         self.assertFalse(self.vm.on)
-        self.assertEqual(self.vm.calls[-1], "revert:Aegis-Inert-" + "5" * 16)
-        # Protection never turned off: every attempt is recorded and the VM is restored to A.
+        self.assertEqual(self.vm.calls[-1], "revert:" + TOOLCHAIN)
+        # Protection never turned off: every attempt is recorded and the VM is restored to its MSVC copy.
         self.lab.prompt = lambda message: None
         with self.assertRaisesRegex(ValueError, "not in state F"):
             self.lab.make_f()
         self.assertFalse(self.vm.on)
-        self.assertEqual(self.vm.calls[-1], "revert:Aegis-Inert-" + "5" * 16)
+        self.assertEqual(self.vm.calls[-1], "revert:" + TOOLCHAIN)
         self.assertFalse(any(c.startswith("snapshot:") for c in self.vm.calls))
         probes = [c for c in self.workspace.glob("research-lab/cycles/cycle-*")
                   if json.loads((c / "cycle.json").read_text())["state"] == "F"]
@@ -579,12 +602,13 @@ class HostLabTests(unittest.TestCase):
 
     def test_make_f_snapshots_only_a_verified_state_f(self):
         self.register()
+        self.lab.prompt = self.prompts.append
         with self.assertRaisesRegex(ValueError, "not in state F"):
             self.lab.make_f()  # the operator has not turned protection off
         self.assertFalse(any(c.startswith("snapshot:") for c in self.vm.calls))
-        self.state = STATE_F
+        self.lab.prompt = self.turn_off
         record = self.lab.make_f()
-        self.assertRegex(record["snapshot"], r"^Aegis-StateF-[0-9a-f]{16}$")
+        self.assertEqual((record["snapshot"], record["base"]["snapshot"]), (ACTIVE_F, TOOLCHAIN))
         self.assertFalse(any("aegisresearch-" in k for k in self.vm.snapshots[record["snapshot"]]))
         self.assertTrue(any("Tamper Protection" in p for p in self.prompts))
 
@@ -596,11 +620,41 @@ class HostLabTests(unittest.TestCase):
             if "dar įjungta" in message:
                 self.state = STATE_F  # the policy took effect after the first probe
         self.lab.prompt = operator
-        reverts = self.vm.calls.count("revert:Aegis-Inert-" + "5" * 16)
         record = self.lab.make_f()
         self.assertEqual(record["state"], "F")
-        self.assertEqual(self.vm.calls.count("revert:Aegis-Inert-" + "5" * 16), reverts + 1)
+        self.assertEqual(self.vm.calls.count("revert:" + TOOLCHAIN), 1)
         self.assertFalse(any("aegisresearch-" in k for k in self.vm.snapshots[record["snapshot"]]))
+
+    def test_the_first_state_f_stays_a_record_and_is_never_used(self):
+        self.register()
+        old = self.workspace / "research-lab" / "states" / "F.json"
+        old.write_text(json.dumps({"state": "F", "snapshot": "Aegis-StateF-" + "8" * 16}))
+        before = old.read_bytes()
+        with self.assertRaisesRegex(ValueError, "State F is not registered"):
+            self.lab.state("F")
+        record = self.lab.make_f()
+        self.assertEqual((old.read_bytes(), self.lab.state("F")["snapshot"]), (before, ACTIVE_F))
+        self.assertEqual(record["differences_from_a"], [])
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            self.lab.make_f()
+
+    def test_state_f_is_made_only_from_a_copy_in_state_a(self):
+        self.register()
+        self.state = STATE_F  # the copy already has protection off
+        with self.assertRaisesRegex(ValueError, "not in state A"):
+            self.lab.make_f()
+        self.assertFalse(any("Tamper Protection" in p for p in self.prompts))
+        self.assertEqual(self.vm.calls[-1], "revert:" + TOOLCHAIN)
+        self.assertIsNone(vm_research_lab.load_state(self.workspace / "research-lab", "F"))
+
+    def test_version_differences_between_a_and_f_are_written_down(self):
+        self.register()
+        original = self.answer
+        self.vm.guest = lambda action, *rest: {**original(action, *rest), "vmware_tools": {"version": "13.1"}}
+        record = self.lab.make_f()
+        self.assertEqual(record["differences_from_a"], ["vmware_tools"])
+        self.assertEqual((record["versions"]["A"]["vmware_tools"], record["versions"]["F"]["vmware_tools"]),
+                         ("13.0", "13.1"))
 
     def test_av_check_needs_uac_and_validates_the_report(self):
         self.register()
@@ -638,7 +692,6 @@ class HostLabTests(unittest.TestCase):
 
     def test_functionality_cycle_evaluates_the_card(self):
         self.register()
-        self.state = STATE_F
         self.lab.make_f()
         card = Path(self.temp.name) / "card.json"
         card.write_text(json.dumps(CARD))
@@ -647,6 +700,16 @@ class HostLabTests(unittest.TestCase):
         self.assertEqual(results, [{"sample_id": "baseline", "status": "PASS", "reasons": []}])
         record = json.loads((cycle / "record-baseline.json").read_text())
         self.assertEqual((record["synthetic"], record["card_sha256"]), (True, functionality_card.card_sha256(CARD)))
+        self.assertEqual(json.loads((cycle / "cycle.json").read_text())["snapshot"], ACTIVE_F)
+        # A run whose guest was really in another state is an error, whatever the copy is called.
+        original = self.answer
+        for changes in ({"defender_before": dict(STATE_A)}, {"defender_after": dict(STATE_A)},
+                        {"defender_before": None}, {"expected_state": "A"}):
+            with self.subTest(changes=changes):
+                shutil.rmtree(Path(self.temp.name) / "guest")
+                self.vm.guest = lambda action, *rest: {**original(action, *rest), **changes}
+                with self.assertRaisesRegex(ValueError, "observed state is not the requested state F"):
+                    self.lab.functionality(card, [("baseline", self.sample, workdir + "2")])
 
     def test_snapshot_names_and_guest_paths_are_checked(self):
         for name in ("Aegis-StateB-" + "0" * 16, "Other", "Aegis-StateA-xyz"):
@@ -665,7 +728,6 @@ if __name__ == "__main__":
 
 
 # --- control recompilation with MSVC (7a) ------------------------------------------
-TOOLCHAIN = "Aegis-A-MSVC-x64"
 BANNER = "Microsoft (R) C/C++ Optimizing Compiler Version 19.44.35215 for x64\nusage: cl [ option... ]\n"
 
 
@@ -782,14 +844,32 @@ class GuestBuildTests(unittest.TestCase):
             lab.control_build(FakeSystem([STATE_A], run=self.cmd), self.request(), self.root)
 
 
+class GuestStateTests(unittest.TestCase):
+    """Builds and functionality runs start only in the state their request names."""
+
+    def test_another_state_stops_the_work_before_it_starts(self):
+        started = []
+        with self.assertRaisesRegex(ValueError, "STATE_MISMATCH"):
+            lab.in_state(FakeSystem([STATE_A]), "F", lambda: started.append(1))
+        with self.assertRaisesRegex(ValueError, "must name the state"):
+            lab.in_state(FakeSystem([STATE_F]), None, lambda: started.append(1))
+        self.assertEqual(started, [])
+
+    def test_the_observed_state_is_added_before_and_after_the_work(self):
+        value = lab.in_state(FakeSystem([STATE_F, STATE_A]), "F", lambda: {"kind": "x"})
+        self.assertEqual((value["expected_state"], value["defender_before"], value["defender_after"]),
+                         ("F", STATE_F, STATE_A))
+
+
 class HostBuildTests(unittest.TestCase):
-    """Two builds from fresh restores of the toolchain snapshot, compared on the Mac."""
+    """Two builds from fresh restores of state F, compared on the Mac."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.workspace = Path(self.temp.name) / "panel"
         self.workspace.mkdir()
-        self.vm = FakeVM([TOOLCHAIN], self.answer)
+        register_states(self.workspace)
+        self.vm = FakeVM([ACTIVE_F], self.answer)
         self.lab = vm_research_lab.ResearchLab(self.vm, self.workspace, username="AegisLab", credential="x",
                                                tools=TOOLS, prompt=lambda m: None, progress=lambda m: None,
                                                poll_seconds=0, wait_limit=5)
@@ -812,7 +892,7 @@ class HostBuildTests(unittest.TestCase):
         vm.mkdir(folder)
         output = self.outputs.pop(0)
         vm.fs[key(folder + r"\control.exe")] = output
-        return {"kind": "control_build", "run_id": request["run_id"], "source_sha256": request["source_sha256"],
+        return in_f({"kind": "control_build", "run_id": request["run_id"], "source_sha256": request["source_sha256"],
                 "settings": request["settings"], "host_target": request["host_target"], "exit_code": 0,
                 "compiled": True, "errors": [],
                 "toolset": "14.44.35207", "sdk_version": self.sdks.pop(0), "linker_sha256": "f" * 64,
@@ -820,7 +900,7 @@ class HostBuildTests(unittest.TestCase):
                 "compiler": {"name": "MSVC cl.exe (HostARM64, x64 target)", "version": "19.44.35230",
                              "sha256": "e" * 64},
                 "output": {"path": folder + r"\control.exe", "sha256": hashlib.sha256(output).hexdigest(),
-                           "bytes": len(output), "machine": self.machines.pop(0)}}
+                           "bytes": len(output), "machine": self.machines.pop(0)}})
 
     def step(self):
         import research_session
@@ -828,11 +908,11 @@ class HostBuildTests(unittest.TestCase):
 
     def test_two_identical_builds_pass_the_control(self):
         import research_session
-        folder, result = self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        folder, result = self.lab.control_rebuild(self.source)
         self.assertEqual(result["verdict"], {"same_conditions": True, "reproducible": "IDENTICAL"})
         self.assertTrue(result["same_as_expected"])
         self.assertEqual(result["conditions"]["sdk_version"], "10.0.26100.0")
-        self.assertEqual(self.vm.calls.count("revert:" + TOOLCHAIN), 4)  # before and after each build
+        self.assertEqual(self.vm.calls.count("revert:" + ACTIVE_F), 4)  # before and after each build
         expected = json.loads((folder / "expected.json").read_text())
         started = [json.loads((self.root / "cycles" / c / "cycle.json").read_text())["started_at_utc"]
                    for c in result["cycles"]]
@@ -850,7 +930,7 @@ class HostBuildTests(unittest.TestCase):
 
     def test_different_outputs_are_recorded_and_do_not_pass(self):
         self.outputs = [x64_program(b"one"), x64_program(b"two")]
-        _, result = self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        _, result = self.lab.control_rebuild(self.source)
         self.assertEqual(result["verdict"]["reproducible"], "DIFFERENT")
         self.assertFalse(result["same_as_expected"])
         self.assertFalse(self.step()["ok"])
@@ -859,11 +939,11 @@ class HostBuildTests(unittest.TestCase):
     def test_another_sdk_in_one_build_is_not_the_same_conditions(self):
         self.sdks = ["10.0.26100.0", "10.0.22621.0"]
         with self.assertRaisesRegex(ValueError, "same conditions: sdk_version"):
-            self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+            self.lab.control_rebuild(self.source)
         self.assertFalse(self.step()["ok"])
 
     def test_the_verdict_is_recomputed_from_the_cycles_and_their_files(self):
-        folder, result = self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        folder, result = self.lab.control_rebuild(self.source)
         stored = (folder / "result.json").read_text()
         first, second = (self.root / "cycles" / c for c in result["cycles"])
         cases = {
@@ -888,7 +968,7 @@ class HostBuildTests(unittest.TestCase):
         self.assertTrue(self.step()["ok"])
 
     def test_a_match_needs_the_restore_proven_between_the_builds(self):
-        folder, result = self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        folder, result = self.lab.control_rebuild(self.source)
         first, second = (self.root / "cycles" / c for c in result["cycles"])
         (proof,) = first.glob("restored*.json")
         original = proof.read_text()
@@ -914,7 +994,7 @@ class HostBuildTests(unittest.TestCase):
 
     def test_an_invalid_expectation_time_never_blocks_the_laboratory(self):
         import research_session
-        folder, _ = self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        folder, _ = self.lab.control_rebuild(self.source)
         for bad, name in ((None, "build-null"), (12, "build-number"), ("yesterday", "build-text"),
                           ("2026-11-29T09:00:00", "build-naive")):
             (self.root / "builds" / name).mkdir()
@@ -933,26 +1013,26 @@ class HostBuildTests(unittest.TestCase):
         self.outputs, self.sdks, self.machines = [x64_program()] * 4, ["10.0.26100.0"] * 4, ["AMD64"] * 4
         import hashlib
         source_sha = hashlib.sha256(self.source.read_bytes()).hexdigest()
-        cycle, report = self.lab.build(self.source, snapshot=TOOLCHAIN, source_sha256=source_sha, compiled_only=False)
+        cycle, report = self.lab.build(self.source, source_sha256=source_sha, compiled_only=False)
         self.assertEqual((report["compiled"], report["errors"]), (False, ["error LNK2019: x"]))
         self.assertFalse((cycle / "control.exe").exists())
         with self.assertRaisesRegex(ValueError, "did not compile"):
-            self.lab.build(self.source, snapshot=TOOLCHAIN, source_sha256=source_sha)
+            self.lab.build(self.source, source_sha256=source_sha)
         with self.assertRaisesRegex(ValueError, "did not compile"):
-            self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+            self.lab.control_rebuild(self.source)
 
     def test_the_file_header_decides_the_target(self):
         arm = bytearray(x64_program())
         arm[0x44:0x46] = (0xAA64).to_bytes(2, "little")
         self.outputs = [bytes(arm)]  # the report claims AMD64; the fetched file says ARM64
         with self.assertRaisesRegex(ValueError, "not an x64"):
-            self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+            self.lab.control_rebuild(self.source)
         self.assertFalse(self.step()["ok"])
 
     def test_an_unrestored_build_folder_stops_the_control(self):
         self.vm.keep_on_revert = key(LOCAL + r"\AegisBuild")  # a revert that leaves the build folder behind
         with self.assertRaisesRegex(ValueError, "earlier cycle"):
-            self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+            self.lab.control_rebuild(self.source)
         self.assertEqual(self.step()["summary"], "Kompiliavimas nebaigtas")
 
     def test_an_interrupted_record_never_blocks_the_laboratory(self):
@@ -966,7 +1046,7 @@ class HostBuildTests(unittest.TestCase):
         (builds / "build-broken" / "expected.json").write_text('{"written_at_utc": "2026')  # half written
         self.assertFalse(research_session.step_results(self.workspace)[1]["build_control"]["ok"])
         # A complete comparison is still found and judged beside the broken ones.
-        self.lab.control_rebuild(self.source, snapshot=TOOLCHAIN)
+        self.lab.control_rebuild(self.source)
         self.assertTrue(self.step()["ok"])
 
     def test_the_guest_build_ends_before_the_host_stops_waiting(self):

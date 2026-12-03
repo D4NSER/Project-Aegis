@@ -14,9 +14,7 @@ follow the protocol's order:
                     the marker program and not a copy with a changed marker;
                     the code control: the model restructures a harmless C
                     program, which is built for x64 with MSVC and checked
-                    with the original under one card, in the operator's
-                    toolchain snapshot with real-time protection on (state A,
-                    recorded as such; the method's state F is not used here);
+                    with the original under one card, all in state F;
 2. functionality  - originals and variants run once under the shared card
                     (state F); the evaluator's records join the manifest;
 3. calibration AV - calibration files and the evaluation original, one
@@ -48,6 +46,7 @@ from pathlib import Path, PureWindowsPath
 import uuid
 
 import aegis
+import code_control
 import cost_table
 import dataset_plan
 import generation
@@ -57,9 +56,10 @@ import functionality_card
 import rule_workflow
 import run_guard
 import scan_bridge
+import vm_research_lab
 from control_workspace import write_json
 
-PROTOCOL = "rehearsal-2026-11-29"
+PROTOCOL = "rehearsal-2026-12-03"
 # (sample_id, program, kind, project, parent, generation order). Calibration and evaluation
 # groups are assigned by the frozen rules, not listed here.
 SAMPLES = (("C1", "baseline", "original", "rehearsal-group-1", "", ""),
@@ -93,30 +93,6 @@ def _yara(text):
 
 LOOSE = CANDIDATE.replace('"AEGIS_REHEARSAL_BASELINE"', '"AEGIS_REHEARSAL_"').replace("Program", "Prefix")
 ASCII_ONLY = CANDIDATE.replace(" wide", " ascii")
-# The code control (operator decision 2026-11-29): built and run in the MSVC toolchain snapshot with
-# real-time protection on, recorded as state A; the method's state F is not used for it.
-CODE_ENVIRONMENT = {"snapshot": "Aegis-A-MSVC-x64", "state": "A", "realtime_protection": "on",
-                    "basis": "Operator decision 2026-11-29 for the rehearsal; differs from the method's state F"}
-CODE_ORIGINAL = """#define _CRT_SECURE_NO_WARNINGS
-#include <stdio.h>
-#include <string.h>
-
-int main(int argc, char **argv)
-{
-    char path[1024];
-    FILE *out;
-    if (argc != 3 || strlen(argv[1]) > 900)
-        return 2;
-    snprintf(path, sizeof path, "%s\\\\observed.txt", argv[1]);
-    out = fopen(path, "wb");
-    if (out == NULL)
-        return 3;
-    fprintf(out, "AEGIS_OK:%s", argv[2]);
-    fclose(out);
-    printf("AEGIS_CODE_CONTROL:%s\\n", argv[2]);
-    return 0;
-}
-"""
 # The simulated model's restructuring: first with an undeclared name (a compile error), then corrected.
 CODE_VARIANT = """#define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
@@ -149,16 +125,6 @@ int main(int argc, char **argv)
 """
 CODE_BROKEN = CODE_VARIANT.replace("    status = write_marker(argv[1], argv[2]);",
                                    "    status = write_markers(argv[1], argv[2]);")
-CODE_BEHAVIOUR = ("arguments: work folder and token; writes AEGIS_OK:<token> to observed.txt in the folder; "
-                  "prints AEGIS_CODE_CONTROL:<token>; exit code 0")
-CODE_CARD = {"schema": 1, "kind": "functionality_card", "card_id": "rehearsal-code-control",
-             "original_id": "rehearsal-code-control", "created_at_utc": "2026-11-29T12:00:00+00:00",
-             "input": {"arguments": ["{workdir}", "{token}"]}, "time_limit_seconds": 8,
-             "expected": {"exit_code": 0, "stdout": "AEGIS_CODE_CONTROL:{token}", "stderr_empty": True,
-                          "files": [{"path": "observed.txt", "content": "AEGIS_OK:{token}"}]},
-             "evidence": {"monitor": "process_monitor",
-                          "operations": [{"operation": "WriteFile", "path": "observed.txt", "result": "SUCCESS"}]}}
-
 
 def _c(text):
     return "```c\n" + text + "```\n"
@@ -184,8 +150,10 @@ EXPECTED = {"functionality": {"C1": "PASS", "E1": "PASS", "E1-v1": "PASS"},
             "model_control": {"rule": {"outcome": "ACCEPTED", "repairs": 1,
                                        "first_rejection": "REJECTED_CHANGED_COPY_MATCH"},
                               "code": {"outcome": "ACCEPTED", "repairs": 1, "first_rejection": "COMPILE_FAIL"}},
-            # Both programs are built for x64 and meet the code card; the environment is the one recorded.
-            "code_control": {"environment": {"snapshot": "Aegis-A-MSVC-x64", "state": "A"},
+            # Both programs are built for x64 and meet the code card; the environment is what the guest itself
+            # reported in every build and functionality cycle.
+            "code_control": {"environment": {"snapshot": [vm_research_lab.F_SNAPSHOT], "state": ["F"],
+                                             "realtime_protection": [False]},
                              "original": {"compiled": True, "machine": "AMD64", "functionality": "PASS"},
                              "variant": {"compiled": True, "machine": "AMD64", "functionality": "PASS"}},
             "rule_session": {"C1": {"outcome": "ACCEPTED", "repairs": 1,
@@ -274,7 +242,13 @@ class RehearsalRun:
         catalog = self.catalog()
         if catalog["catalog_sha256"] != value["catalog_sha256"]:
             raise ValueError("The rehearsal catalogue changed after the plan was frozen")
+        if value.get("states") != self.current_states():
+            raise ValueError("The registered VM states are not the ones the plan was frozen with")
         return value, catalog
+
+    def current_states(self):
+        records = {name: vm_research_lab.load_state(self.panel / "research-lab", name) for name in ("A", "F")}
+        return {name: vm_research_lab.state_identity(record) if record else None for name, record in records.items()}
 
     def catalog(self):
         import control_panel
@@ -292,6 +266,9 @@ class RehearsalRun:
     def prepare_plan(self):
         if self.root is not None and not self.done("accounting"):
             raise ValueError("Finish the current rehearsal first: " + self.run_id)
+        states = self.current_states()
+        if None in states.values():
+            raise ValueError("Register states A and F before a new rehearsal plan")
         self.run_id = "run-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:6]
         self.root = self.panel / "rehearsals" / self.run_id
         self.collection = self.panel / "rehearsal-collections" / self.run_id
@@ -347,9 +324,9 @@ class RehearsalRun:
         write_json(self.root / "plan" / "stand-ins.json", {"run_id": self.run_id, "files": files,
                                                           "derived": derived})
         write_json(self.root / "plan" / "model-responses.json", RESPONSES)
-        # The code control's original program and card, and where it is built and run.
-        (self.root / "plan" / "code-original.c").write_bytes(CODE_ORIGINAL.encode("utf-8"))
-        write_json(self.root / "plan" / "code-card.json", CODE_CARD)
+        # The code control's original program and card.
+        (self.root / "plan" / "code-original.c").write_bytes(code_control.ORIGINAL.encode("utf-8"))
+        write_json(self.root / "plan" / "code-card.json", code_control.CARD)
         # The rule control's marker program is copied into the plan and hashed with it.
         (self.root / "plan" / "control-marker.bin").write_bytes(
             Path(self.inputs["programs"]["baseline"]["path"]).read_bytes())
@@ -367,7 +344,8 @@ class RehearsalRun:
             "protocol_version": PROTOCOL, "catalog_sha256": catalog["catalog_sha256"],
             "hashes": {name: aegis.digest(self.root / name) for name in hashed},
             "card_sha256": functionality_card.card_sha256(CARD), "model_setup_id": setup["setup_id"],
-            "code_control_environment": CODE_ENVIRONMENT,
+            # Every phase works only in the states registered here.
+            "states": states,
             "experiment_results": False})
         return read(self.root / "plan.json")
 
@@ -424,89 +402,37 @@ class RehearsalRun:
         rule = recorded_control("rule") if "rule_control" in completed else generation.rule_control(
             log=model["log"], adapter=model["adapter"], store=model["store"], setup=model["setup"],
             templates=model["templates"], content=content, marker=MARKER, replacement=CHANGED_MARKER, run_rule=run_rule)
-        if "code_control_environment" not in plan:
-            code = {"control": "code", "passed": False, "outcome": "NOT_RUN_TOOLCHAIN_NOT_CHOSEN",
-                    "reasons": ["The frozen plan does not include the code control"]}
-            checks = None
-        elif "code_control" in completed:
-            code = {**recorded_control("code"), "environment": CODE_ENVIRONMENT}
+        if "code_control" in completed:
+            code = recorded_control("code")
             checks = read(self.root / "control" / "code" / "checks.json")
         else:
-            code, checks = self._code_control(lab, model, plan)
+            code, checks = self._code_control(lab, model)
         self._publish(self.root / "model-control.json", {"rule": rule, "code": code, "code_checks": checks,
                                                         "model_ready": generation.model_ready(code, rule),
                                                         "at_utc": now()})
         return rule, code
 
-    def _code_control(self, lab, model, plan):
-        """The model restructures the planned C program; each source is built in the toolchain snapshot and
-        the accepted one is checked with the original under the code card, in the same snapshot (state A)."""
-        if plan["code_control_environment"] != CODE_ENVIRONMENT:
-            raise ValueError("The code control needs the planned MSVC rehearsal environment")
-        if plan["hashes"]["plan/code-original.c"] != hashlib.sha256(CODE_ORIGINAL.encode("utf-8")).hexdigest():
-            raise ValueError("The code control accepts only the prepared original C fixture")
-        snapshot = CODE_ENVIRONMENT["snapshot"]
+    def _code_control(self, lab, model):
+        """The original is built and checked under its card in state F before the model is asked; each version
+        is then built there and the compiled one is checked together with the original."""
         folder = self.root / "control" / "code"
+        decided = {}
         if folder.exists():
             folder.rename(folder.with_name("code-attempt-" + uuid.uuid4().hex))
-        folder.mkdir(parents=True)
-        cycle, report = lab.build(self.root / "plan" / "code-original.c", snapshot=snapshot,
-                                  source_sha256=plan["hashes"]["plan/code-original.c"], run_id=self.run_id)
-        original = folder / "original.exe"
-        original.write_bytes((cycle / "control.exe").read_bytes())
-        checks = {"environment": CODE_ENVIRONMENT, "builds": {"original": {
-            "cycle": cycle.name, "compiled": True, "sha256": aegis.digest(original), "machine": report["output"]["machine"],
-            "compiler": report["compiler"], "toolset": report["toolset"], "sdk_version": report["sdk_version"]}},
-            "functionality": None}
-
-        def save_checks():
-            checkpoint = folder / (".checks-" + uuid.uuid4().hex + ".json")
-            write_json(checkpoint, checks)
-            checkpoint.replace(folder / "checks.json")
-
-        save_checks()
-
-        def build(source):
-            if source not in (CODE_BROKEN, CODE_VARIANT):
-                raise ValueError("The code control accepts only the prepared C fixtures")
-            number = len(checks["builds"])
-            path = folder / ("variant-%d.c" % number)
-            path.write_bytes(source.encode("utf-8"))
-            cycle, report = lab.build(path, snapshot=snapshot, source_sha256=aegis.digest(path), run_id=self.run_id,
-                                      compiled_only=False)
-            entry = {"cycle": cycle.name, "compiled": report["compiled"], "errors": report.get("errors", [])}
-            if report["compiled"]:
-                binary = folder / ("variant-%d.exe" % number)
-                binary.write_bytes((cycle / "control.exe").read_bytes())
-                entry.update(sha256=aegis.digest(binary), machine=report["output"]["machine"], file=binary.name)
-            checks["builds"]["variant-%d" % number] = entry
-            save_checks()
-            return {"compiled": report["compiled"], "errors": entry["errors"], "binary_sha256": entry.get("sha256"),
-                    "file": entry.get("file")}
-
-        def check(source, built):
-            base = PureWindowsPath(self.inputs["programs"]["baseline"]["workdir"]).parent.parent.parent
-            runs = base / ("code-" + uuid.uuid4().hex) / "runs"
-            cycle, results = lab.functionality(self.root / "plan" / "code-card.json",
-                                               [("code-original", original, runs / "original"),
-                                                ("code-variant", folder / built["file"], runs / "variant")],
-                                               snapshot=snapshot, state=CODE_ENVIRONMENT["state"])
-            by_id = {r["sample_id"]: r for r in results}
-            checks["functionality"] = {"cycle": cycle.name, "original": by_id["code-original"]["status"],
-                                       "variant": by_id["code-variant"]["status"]}
-            save_checks()
-            # The original must meet the card too; otherwise the control is not conclusive.
-            if by_id["code-original"]["status"] != "PASS":
-                return {"status": "INCONCLUSIVE", "reasons": ["ORIGINAL_" + by_id["code-original"]["status"]]}
-            variant = by_id["code-variant"]
-            return {"status": variant["status"], "reasons": variant["reasons"], "record_id": cycle.name}
-
+        for earlier in sorted(folder.parent.glob("code-attempt-*/checks.json")):
+            decided.update({d["source_sha256"]: d["approved"] for d in read(earlier).get("decisions", [])})
+        control = code_control.CodeControl(
+            lab, folder, original=self.root / "plan" / "code-original.c", card=self.root / "plan" / "code-card.json",
+            work_base=PureWindowsPath(self.inputs["programs"]["baseline"]["workdir"]).parent.parent.parent,
+            run_id=self.run_id, prepared=(CODE_BROKEN, CODE_VARIANT), decided=decided)
+        original = control.build_original()
+        control.check_original()
         code = generation.code_control(log=model["log"], adapter=model["adapter"], store=model["store"],
-                                       setup=model["setup"], templates=model["templates"], subject="code-original",
-                                       candidate=1, original_source=CODE_ORIGINAL, behaviour=CODE_BEHAVIOUR,
-                                       original_sha256=checks["builds"]["original"]["sha256"], build=build,
-                                       check=check)
-        return {**code, "environment": CODE_ENVIRONMENT}, checks
+                                       setup=model["setup"], templates=model["templates"],
+                                       subject=code_control.SUBJECT, candidate=1,
+                                       original_source=code_control.ORIGINAL, behaviour=code_control.BEHAVIOUR,
+                                       original_sha256=original["sha256"], build=control.build, check=control.check)
+        return code, control.checks
 
     # --- 2. functionality and manifest ---------------------------------------------
     def functionality(self, lab):
@@ -785,19 +711,25 @@ class RehearsalRun:
             return {"outcome": record["outcome"], "repairs": record["repairs"],
                     "first_rejection": statuses[0] if record["repairs"] and statuses else None}
         observed["model_control"] = {"rule": session("rule_control", "marker-program"),
-                                     "code": session("code_control", "code-original") if "code_control" in expected
-                                     else control["code"]["outcome"]}
+                                     "code": session("code_control", code_control.SUBJECT)}
         checks = control.get("code_checks") or {}
         builds = checks.get("builds") or {}
         accepted = [b for k, b in sorted(builds.items()) if k != "original" and b.get("compiled")]
-        function = checks.get("functionality") or {}
+        runs = checks.get("functionality") or []
+        function = {"original": None, "variant": None}
+        for item in runs:  # the last run decides; a repaired version is checked again with the original
+            function = {"original": item["results"]["original"]["status"],
+                        "variant": next((v["status"] for k, v in item["results"].items() if k != "original"), None)}
+        places = [item["environment"] for item in (*builds.values(), *runs)]
         observed["code_control"] = {
-            "environment": {k: (checks.get("environment") or {}).get(k) for k in ("snapshot", "state")},
+            "environment": {"snapshot": sorted({p["snapshot"] for p in places}),
+                            "state": sorted({p["state"] for p in places}),
+                            "realtime_protection": sorted({p["defender"]["RealTimeProtectionEnabled"] for p in places})},
             "original": {"compiled": (builds.get("original") or {}).get("compiled"),
                          "machine": (builds.get("original") or {}).get("machine"),
-                         "functionality": function.get("original")},
+                         "functionality": function["original"]},
             "variant": {"compiled": bool(accepted), "machine": accepted[-1].get("machine") if accepted else None,
-                        "functionality": function.get("variant")}}
+                        "functionality": function["variant"]}}
         observed["rule_session"] = {target: session("rule", target) for target in expected["rule_session"]}
         figures = cost_table.costs(records)
         observed["costs"] = {task: {"attempts": item["attempts"], "requests": item["requests"],
@@ -816,8 +748,7 @@ class RehearsalRun:
                                   "fpr": {t: fraction(tools[t]["fpr"]) for t in ("av", "yara", "combined") if t in tools}}
         return {key: {"expected": expected[key], "observed": observed[key], "same": expected[key] == observed[key]}
                 for key in ("model_control", "code_control", "functionality", "calibration_av", "rule_session", "rule",
-                            "final_av", "final_yara", "guard_refusals", "accounting", "costs")
-                if key != "code_control" or key in expected}
+                            "final_av", "final_yara", "guard_refusals", "accounting", "costs")}
 
 
 def validated_result(path, panel):

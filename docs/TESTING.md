@@ -303,10 +303,15 @@ operator approves Windows UAC. No report within the waiting limit is a
 timeout, not a result; a guest failure record is shown and kept.
 
 Commands: `register-a --snapshot NAME` records an existing baseline as state A
-after a probe; `make-f` boots state A, shows the operator the manual steps
-(Tamper Protection off, real-time protection off by policy), probes until the
-guest is really in state F, removes the probe kit and creates an
-`Aegis-StateF-*` cold snapshot; `probe` records Windows build, VMware Tools
+after a probe; `make-f` boots the operator's MSVC copy of state A
+(`Aegis-A-MSVC-x64`), probes that it is really in state A, shows the operator
+the manual steps (Tamper Protection off, real-time protection off by policy),
+probes until the guest is really in state F, removes the probe kit and creates
+the cold snapshot `Aegis-F-MSVC-x64`. It is registered as
+`states/F-MSVC.json` together with the versions of A, the MSVC copy and F and
+the differences found. This is the one active state F: builds, functionality
+and YARA use it, and nothing falls back to the first state F (`states/F.json`,
+without a compiler), which stays as the record of earlier runs; `probe` records Windows build, VMware Tools
 version, Defender state and policy; `eicar-realtime` (A) measures how long
 Defender takes to record the official EICAR text for its exact path and keeps
 the recorded source names; `eicar-custom` (F) leaves the text on disk with
@@ -316,7 +321,7 @@ reports with `scan_bridge` or apply the card evaluator. Functionality records
 from these cycles are marked synthetic: they are laboratory controls.
 
 The desktop app's **Laboratorija** section (`src/research_session.py`) runs
-the same seven controls with fixed inputs taken from saved records: the current
+the same controls with fixed inputs taken from saved records: the current
 cold baseline, the verified tool kit that belongs to it and the two managed
 rehearsal programs (their hashes are checked; the card and control rule are
 written once under `research-lab/inputs` and a changed copy is refused). Steps
@@ -326,6 +331,16 @@ requests appear in the page with "continue" and "cancel"; cancelling restores
 the VM. Each step's latest outcome is read back from the cycle records and
 compared with the outcome written down before the run. The section and the
 older control drawer never hold a VM connection at the same time.
+
+Builds and functionality runs name the state they are for. The guest starts
+them only when its own Defender reading matches that state and reports the
+reading before and after the work; the host refuses a report whose observed
+state differs, whatever the snapshot is called. The step "Kontrolinė C programa
+pagal kortelę" builds the original control program (`src/code_control.py`) in
+state F and runs it there under its card; its expectation is written first and
+its outcome shows the snapshot, the observed state, the compiler and the card
+result. Results recorded in another snapshot than the registered one are
+history and are not shown as current.
 
 The first laboratory run (2026-11-28) showed that Defender's real-time
 protection in this guest records a file when it is opened, not when it is
@@ -423,6 +438,13 @@ the C sources and built programs of the code control. A retry reuses completed
 model attempts and sets aside an interrupted build's files. Rehearsals with
 earlier frozen plans keep their original protocol version and comparison groups.
 
+From 2026-12-03 (protocol `rehearsal-2026-12-03`) the code control runs in the
+active state F like every other functionality check. The plan records which
+registered states A and F it was frozen with, and every phase stops if another
+state is registered later. The original program is built and checked under its
+card before the model is asked, so its result does not depend on the model. The
+compared environment is what the guest reported in each build and run.
+
 `mode: rehearsal` applies all research-mode evidence checks (validated reports,
 named segments, freeze record and order) but requires synthetic functionality
 records and reports `experiment_results: false`. The run's recorded outcomes
@@ -432,10 +454,10 @@ real guest-side decision code on a fake Windows system.
 
 ### C/C++ control recompilation (laboratory step 8)
 
-The operator prepares a toolchain snapshot (`Aegis-A-MSVC-x64` or
-`Aegis-F-MSVC-x64`: MSVC Build Tools installed offline, network and clipboard
-off); only these names and the managed `Aegis-(Inert|StateA|StateF)-<hex16>`
-names can be reverted. Before the first build the step copies the source into
+The operator prepared the toolchain snapshot `Aegis-A-MSVC-x64` (MSVC Build
+Tools installed offline, network and clipboard off); the active state F,
+`Aegis-F-MSVC-x64`, is made from it and builds run there. Only these names and
+the managed `Aegis-(Inert|StateA|StateF)-<hex16>` names can be reverted. Before the first build the step copies the source into
 a new comparison folder together with its expectation (x64, identical
 outputs); the folder is published by renaming only after both are written.
 Both builds use that frozen copy, each from a fresh revert of the snapshot,

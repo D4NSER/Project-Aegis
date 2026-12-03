@@ -247,15 +247,14 @@ const RESTORE={VERIFIED:'patvirtintas',PENDING:'laukia kito paleidimo',SNAPSHOT_
 const ICONS={
   shield:'<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 5 6v5c0 4.5 3 8.2 7 10 4-1.8 7-5.5 7-10V6z"></path><path d="m9 12 2 2 4-4"></path></svg>',
   shieldOff:'<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 5 6v5c0 4.5 3 8.2 7 10 4-1.8 7-5.5 7-10V6z"></path><path d="M4 4l16 16"></path></svg>',
-  code:'<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"></path></svg>',
   key:'<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"></circle><path d="m10.8 12.2 8.7-8.7M16 7l3 3M14 9l2 2"></path></svg>'};
 function stepIcon(state,n){return `<span class="step-icon ${state}">${state==='done'?'✓':esc(n)}</span>`;}
 function srOnly(text){return `<h1 class="sr-only">${esc(text)}</h1>`;}
 function readiness(r){
-  const steps=r.steps||[],states=r.states||{},build=steps.find(s=>s.id==='build_control')?.result;
-  const copies=[states.A,states.F,build?.ok].filter(Boolean).length,ok=steps.filter(s=>s.result?.ok).length;
+  const steps=r.steps||[],states=r.states||{};
+  const copies=[states.A,states.F].filter(Boolean).length,ok=steps.filter(s=>s.result?.ok).length;
   const cmp=Object.values((r.rehearsal||{}).comparison||{});
-  return [['VM kopijos',copies+' iš 3 paruoštos',copies===3],['Laboratorinės kontrolės',ok+' iš '+steps.length+' sutampa',ok===steps.length],
+  return [['VM kopijos',copies+' iš 2 paruoštos',copies===2],['Laboratorinės kontrolės',ok+' iš '+steps.length+' sutampa',ok===steps.length],
     ['Paskutinis bendras bandymas',cmp.length?cmp.filter(c=>c.same).length+' iš '+cmp.length+' sutampa':'dar nėra',cmp.length&&cmp.every(c=>c.same)]];
 }
 function labNow(r){
@@ -313,6 +312,7 @@ function labFlow(r){
 }
 function labVm(r){
   const states=r.states||{},steps=r.steps||[];
+  // The compiler is part of state F, so a failed compiler control is a fault of that copy.
   const build=steps.find(s=>s.id==='build_control')?.result;
   const last=[...steps].filter(s=>s.result).sort((a,b)=>String(b.result.at).localeCompare(String(a.result.at)))[0];
   const vm=vmState();
@@ -321,8 +321,7 @@ function labVm(r){
   const copy=r.busy?r.copy:null;
   const tiles=[
     ['shield','Apsauga įjungta','Antivirusinės patikros · A',states.A,!!copy&&copy===states.A?.snapshot],
-    ['shieldOff','Apsauga išjungta','YARA ir funkcionalumas · F',states.F,!!copy&&copy===states.F?.snapshot],
-    ['code','Kompiliatorius','C/C++ kontrolės · MSVC',build?{snapshot:'Aegis-A-MSVC-x64',ok:build.ok}:null,copy==='Aegis-A-MSVC-x64']];
+    ['shieldOff','Apsauga išjungta','C/C++, YARA ir funkcionalumas · F su MSVC',states.F?{...states.F,ok:build?.ok!==false}:null,!!copy&&copy===states.F?.snapshot]];
   return `<div class="zone-head"><h2>VM</h2><button class="link" data-action="open-vm">Atverti Windows</button></div>
     <div class="zone-center vm-panel">
       <div id="lab-vm-power" class="vm-power ${vm==='running'||vm==='starting'?'on':'off'}">
@@ -390,12 +389,12 @@ const guideSections=[
     more:[['Mokomieji failai','trys nepavojingi tekstai eigai išbandyti be HDD; tyrimo imčiai nepriklauso'],['Tinkamumas','katalogo objektai dar nepatvirtina tyrimo parengties; tai nustato protokolas']],
     actions:[['Atverti failus','go-files',true],['Plano perdavimas','lab']]},
   {group:'DARBO EIGA',title:'Laboratorinės kontrolės',where:'Laboratorija › Eiga',heading:'Kontrolės patikrina pačią laboratoriją',
-    lead:'Aštuonios kontrolės parodo, kad VM kopijos, Defender, YARA, funkcionalumo įrašai ir kompiliatorius veikia taip, kaip numatyta. Jos atliekamos prieš tyrimą ir kartojamos, kai kas nors pasikeičia.',
+    lead:'Devynios kontrolės parodo, kad VM kopijos, Defender, YARA, funkcionalumo įrašai ir kompiliatorius veikia taip, kaip numatyta. Jos atliekamos prieš tyrimą ir kartojamos, kai kas nors pasikeičia.',
     steps:[['Atverk sąrašą','Zonoje „Eiga“ spausk „Kartoti kontrolę…“. Prie kiekvienos kontrolės matysi kopiją, kurioje ji vyksta, ir paskutinį rezultatą.'],
       ['Pradėk vieną kontrolę','Vienu metu vyksta tik vienas darbas. Kol jis nebaigtas, kiti mygtukai neaktyvūs.'],
       ['Sek etapus zonoje „Dabar“','Kopija atkuriama, VM paleidžiama, patikra vykdoma, ataskaita perkeliama į Mac, VM atkuriama. Jei reikia tavęs, ten atsiras violetinis langelis.']],
     note:'„Sutampa“ reiškia, kad rezultatas atitinka iš anksto įrašytą lūkestį. Tai įrodo laboratorijos veikimą, ne tyrimo rezultatą.',
-    more:[['Užregistruoti būseną A','A'],['EICAR realaus laiko kontrolė','A · UAC'],['AV patikra nekenksmingai programai','A · UAC'],['Sukurti būseną F','A · tavo veiksmai VM lange'],['EICAR atskiros patikros kontrolė','F · UAC'],['YARA kontrolė','F'],['Funkcionalumo kontrolė','F · UAC'],['C/C++ perkompiliavimas','A·MSVC · du kartus, maišos turi sutapti']],
+    more:[['Užregistruoti būseną A','A'],['EICAR realaus laiko kontrolė','A · UAC'],['AV patikra nekenksmingai programai','A · UAC'],['Sukurti būseną F su MSVC','A·MSVC · tavo veiksmai VM lange'],['EICAR atskiros patikros kontrolė','F · UAC'],['YARA kontrolė','F'],['Funkcionalumo kontrolė','F · UAC'],['C/C++ perkompiliavimas','F · du kartus, maišos turi sutapti'],['Kontrolinė C programa pagal kortelę','F · UAC']],
     moreTitle:'Visos kontrolės ir jų kopijos',
     actions:[['Atverti laboratoriją','go-research',true]]},
   {group:'DARBO EIGA',title:'Bendras bandymas',where:'Laboratorija › Dabar ir Eiga',heading:'Repeticija iš aštuonių fazių',
@@ -404,7 +403,7 @@ const guideSections=[
       ['Kai reikės UAC, būk šalia','Prie tokios fazės parašyta „reikės UAC“. Kitos fazės baigiasi be tavęs.'],
       ['Pabaigoje atverk rezultatą','Kai visos fazės baigtos, „Eiga“ rodo nuorodą į įrašą. „Rezultatuose“ matysi, kiek palyginimų sutapo su lūkesčiais.']],
     note:'Repeticijos rezultatai nėra eksperimento rezultatai. Jie parodo, kad eiga, apskaita ir įrodymai veikia. Modelis repeticijoje imituotas.',
-    more:[['Planas','Mac'],['Modelio kontrolės','F ir A·MSVC · UAC'],['Funkcionalumas','F · UAC'],['Kalibravimo AV','A · UAC'],['Sargas ir taisyklė','F'],['Galutinės AV','A · UAC'],['Galutinė YARA','F'],['Apskaita','Mac']],
+    more:[['Planas','Mac'],['Modelio kontrolės','F · UAC'],['Funkcionalumas','F · UAC'],['Kalibravimo AV','A · UAC'],['Sargas ir taisyklė','F'],['Galutinės AV','A · UAC'],['Galutinė YARA','F'],['Apskaita','Mac']],
     moreTitle:'Fazės ir jų aplinkos',
     actions:[['Atverti laboratoriją','go-research',true]]},
   {group:'DARBO EIGA',title:'Kai reikia tavęs',where:'Laboratorija › Dabar',heading:'Ką atlieki pats Fusion lange',
@@ -442,7 +441,7 @@ const guideSections=[
     actions:[['Atverti laboratoriją','go-research',true],['Nustatymai','go-settings']]},
   {group:'PAGALBA',title:'Sąvokos',where:'',heading:'Trumpas žodynas',
     lead:'Sąvokos, kurias matysi laboratorijoje ir rezultatuose.',
-    terms:[['Būsena A','švari Windows kopija, Defender apsauga realiu laiku įjungta'],['Būsena F','antivirusinė įjungta, apsauga realiu laiku išjungta; YARA ir funkcionalumui'],['A·MSVC','būsenos A kopija su MSVC x64 kompiliatoriumi kodo kontrolei'],
+    terms:[['Būsena A','švari Windows kopija, Defender apsauga realiu laiku įjungta'],['Būsena F','antivirusinė įjungta, apsauga realiu laiku išjungta, įdiegtas MSVC x64 kompiliatorius; kompiliavimui, YARA ir funkcionalumui'],['A·MSVC','būsenos A kopija su kompiliatoriumi; iš jos sukurta būsena F, patikros joje nevyksta'],
       ['Kontrolė','patikra su iš anksto žinomu laukiamu rezultatu'],['Lūkestis','rezultatas, įrašytas prieš patikrą; su juo lyginama'],['Sargas','neleidžia galutinių patikrų be užfiksuoto taisyklių rinkinio'],
       ['Užfiksavimas','taisyklių rinkinio maiša įrašoma prieš galutines patikras'],['Imituotas modelis','repeticijoje modelio atsakymai paruošti iš anksto; tikras modelis nekviečiamas'],['UAC','Windows administratoriaus leidimo langas'],
       ['Atkūrimo įrodymas','įrašas, kad VM grąžinta į tą pačią švarią kopiją'],['S1','saugojimo taisyklė: turinys pašalinamas pasibaigus laikotarpiui'],['S2','eksporto patikra: failų turinys, modelio atsakymai, asmeniniai duomenys']]}

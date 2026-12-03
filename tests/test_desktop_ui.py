@@ -34,15 +34,15 @@ const run = code => vm.runInContext(code, context);
 """
 
 A_SNAPSHOT = "Aegis-Inert-5f00a4094864a29a"
-F_SNAPSHOT = "Aegis-StateF-8a2c7c8c8c6f687e"
+F_SNAPSHOT = "Aegis-F-MSVC-x64"
 
 
 def research(**extra):
     value = {"session_open": True, "connected": True, "busy": False, "running": None, "status": "", "waiting": None, "history": "",
              "stage": None, "running_uac": False, "copy": None,
              "states": {"A": {"snapshot": A_SNAPSHOT}, "F": {"snapshot": F_SNAPSHOT}},
-             "steps": [{"id": "build_control", "title": "C/C++", "state": "A·MSVC", "result": {"ok": True}}],
-             "rehearsal": {"phases": [{"id": "model_control", "title": "Modelio kontrolės", "state": "F · A·MSVC"}]}}
+             "steps": [{"id": "build_control", "title": "C/C++", "state": "F", "result": {"ok": True}}],
+             "rehearsal": {"phases": [{"id": "model_control", "title": "Modelio kontrolės", "state": "F"}]}}
     value.update(extra)
     return value
 
@@ -71,7 +71,7 @@ class DesktopPageTests(unittest.TestCase):
         self.assertEqual("Windows išjungta", self.render(self.meta(), "vmName()"))
 
     def test_only_the_copy_in_use_is_marked_when_a_phase_uses_two(self):
-        for copy, tile in ((F_SNAPSHOT, "Apsauga išjungta"), ("Aegis-A-MSVC-x64", "Kompiliatorius")):
+        for copy, tile in ((F_SNAPSHOT, "Apsauga išjungta"), (A_SNAPSHOT, "Apsauga įjungta")):
             html = self.render(self.meta(busy=True, running="model_control", stage="run", copy=copy),
                                "labVm(S.meta.research)")
             self.assertEqual(1, html.count("Naudojama dabar"), copy)
@@ -96,15 +96,16 @@ class DesktopPageTests(unittest.TestCase):
                                     ("Windows paleidžiama", "Windows veikia", "Windows atkuriama", "Windows išjungta")])
 
     def test_a_failed_compiler_control_is_not_a_ready_copy(self):
-        failed = [{"id": "build_control", "title": "C/C++", "state": "A·MSVC",
+        failed = [{"id": "build_control", "title": "C/C++", "state": "F",
                    "result": {"ok": False, "summary": "Kompiliavimas nebaigtas"}}]
         state = self.meta(steps=failed)
         html = self.render(state, "labVm(S.meta.research)")
-        tile = html[html.index("Kompiliatorius"):]
+        tile = html[html.index("Apsauga išjungta"):]
         self.assertIn("Kontrolė nepavyko", tile[:tile.index("</div>")])
         self.assertNotIn("Paruošta", tile[:tile.index("</div>")])
-        self.assertEqual("2 iš 3 paruoštos", self.render(state, "readiness(S.meta.research)[0][1]"))
-        self.assertEqual("3 iš 3 paruoštos", self.render(self.meta(), "readiness(S.meta.research)[0][1]"))
+        self.assertEqual("2 iš 2 paruoštos", self.render(self.meta(), "readiness(S.meta.research)[0][1]"))
+        missing = self.meta(states={"A": {"snapshot": A_SNAPSHOT}, "F": None})
+        self.assertEqual("1 iš 2 paruoštos", self.render(missing, "readiness(S.meta.research)[0][1]"))
 
     def test_a_record_that_cannot_be_opened_shows_why(self):
         state = {"meta": {"vm": {"state": "stopped"}}, "results": [{"key": "r1", "title": "Bandymas", "mode": "rehearsal_run"}],
