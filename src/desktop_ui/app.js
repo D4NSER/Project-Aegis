@@ -359,13 +359,13 @@ function labNow(r){
   const next=phases.find(p=>p.allowed);
   const rh=r.rehearsal||{},finished=rh.finished;
   const cmp=rh.comparison?Object.values(rh.comparison):[];
-  const last=cmp.length?`<div class="summary-card"><span class="muted">Paskutinis bendras bandymas</span><strong class="${cmp.every(c=>c.same)?'good':'warn'}">${cmp.filter(c=>c.same).length} iš ${cmp.length} sutampa su lūkesčiais</strong><span class="muted">${esc(rh.run_id||'')}</span></div>`:'';
+  const last=cmp.length?`<div class="summary-card" title="${esc(rh.run_id||'')}"><span class="muted">Paskutinis bandymas</span><strong class="${cmp.every(c=>c.same)?'good':'warn'}">${cmp.filter(c=>c.same).length} iš ${cmp.length} sutampa</strong>${rh.result_key?`<button class="link" data-result="${esc(rh.result_key)}">Rezultatas ↗</button>`:''}</div>`:'';
   const ok=steps.filter(s=>s.result?.ok).length;
   const model=r.model,missing=model?.missing;
   const source=rh.model&&!finished?(realModel(rh.model)?'modelio kontrolėms atsako '+rh.model.access.model:'modelis imituotas'):'';
   const start=next?.id==='plan'?`<button class="primary" data-rehearsal-step="plan" data-source="api" ${missing?'disabled':''} title="${esc(missing||'')}">Su tikru „Claude“</button><button class="secondary" data-rehearsal-step="plan">Su imituotu modeliu</button>`:
     next?`<button class="primary" data-rehearsal-step="${esc(next.id)}">Pradėti</button>`:'';
-  return `<div class="zone-head"><h2>Dabar</h2><span class="muted">${esc(r.status)}</span></div>
+  return `<div class="zone-head"><h2>Dabar</h2></div><div class="status-line">${esc(r.status)}</div>
     <div class="zone-center">
       ${next?`<div class="operator calm"><span class="grow">Kitas žingsnis: <strong>${esc(next.id==='plan'&&finished?'naujas bendras bandymas':next.title)}</strong>${next.uac?' · reikės UAC':''}${source?' · '+esc(source):''}${next.id==='plan'&&missing?`<br><span class="muted">Tikram modeliui dar trūksta: ${esc(missing)}</span>`:''}</span>${start}</div>`:''}
       <div class="summary-pair">${last}<div class="summary-card"><span class="muted">Laboratorinės kontrolės</span><strong class="${ok===steps.length?'good':'warn'}">${ok} iš ${steps.length} sutampa</strong><button class="link" data-action="toggle-controls">${S.labControls?'Slėpti sąrašą':'Kartoti kontrolę…'}</button></div>
