@@ -79,7 +79,7 @@ def register_states(panel, a="Aegis-Inert-" + "5" * 16):
     for name, state, snapshot in (("A", "A", a), ("F-MSVC", "F", ACTIVE_F)):
         (folder / (name + ".json")).write_text(json.dumps({
             "schema": 1, "kind": "lab_state", "state": state, "snapshot": snapshot, "probe_cycle": "cycle-" + name,
-            "probe_sha256": "0" * 64, "defender": {}, "windows": {}}))
+            "probe_sha256": "0" * 64, "registered_at_utc": "2026-12-03T10:00:00+00:00", "defender": {}, "windows": {}}))
 
 
 def record(path, source, event_id=1117):

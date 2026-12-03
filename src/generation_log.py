@@ -9,7 +9,14 @@ build-setting changes the researcher made, and the outcome:
 code variants: REFUSED, COMPILE_FAIL, FUNC_FAIL, FUNC_INCONCLUSIVE, DUPLICATE,
                ACCEPTED (a session awaiting a manual response writes nothing
                until it ends and is then replayed from the stored answers);
-rules:         REFUSED or a rule-acceptance decision status.
+rules:         REFUSED or a rule-acceptance decision status;
+both:          the outcomes without a model result, which are not its failures:
+               API_ERROR (no usable answer arrived), RESPONSE_INCOMPLETE (the
+               answer was cut off) and RESEARCHER_STOPPED (the researcher did
+               not allow the received code to be compiled).
+
+A turn answered through the API also names the returned model, the request
+and call IDs, why the answer ended, its tokens and its calculated cost.
 
 A variant is new only if its source differs from the original once comments
 and whitespace are removed, and its file is a duplicate if its SHA-256 equals
@@ -29,12 +36,14 @@ import uuid
 import aegis
 
 MAX_REPAIRS = 3
+NO_RESULT = {"API_ERROR", "RESPONSE_INCOMPLETE", "RESEARCHER_STOPPED"}
 CODE_OUTCOMES = {"REFUSED", "COMPILE_FAIL", "FUNC_FAIL", "FUNC_INCONCLUSIVE", "DUPLICATE", "ACCEPTED"}
 TASKS = {"code_variant", "rule", "code_control", "rule_control"}
 RECORD_FIELDS = {"schema", "kind", "attempt_id", "task", "subject", "candidate", "session_id", "setup_id",
                  "template_sha256", "settings_sha256", "model_id", "mode", "turns", "repairs",
                  "researcher_changes", "outcome", "reasons", "artifacts", "started_at_utc", "finished_at_utc"}
 TURN_FIELDS = {"turn", "kind", "request_sha256", "response_sha256", "refused", "elapsed_seconds"}
+API_FIELDS = {"call_id", "request_id", "model", "stop_reason", "usage", "cost_usd"}
 
 
 def now():
@@ -110,7 +119,8 @@ class Attempt:
             self.record["repairs"] += 1
         self.record["turns"].append({"turn": len(self.record["turns"]), "kind": kind,
                                      "request_sha256": request_sha256, "response_sha256": response_sha256,
-                                     "refused": response["refused"], "elapsed_seconds": response["elapsed_seconds"]})
+                                     "refused": response["refused"], "elapsed_seconds": response["elapsed_seconds"],
+                                     **({"api": response["api"]} if response.get("api") else {})})
 
     def researcher_change(self, description):
         """Only build settings applied equally to the original and all its variants may change."""
@@ -119,7 +129,7 @@ class Attempt:
     def finish(self, outcome, reasons=(), **artifacts):
         if self.record["finished_at_utc"] is not None:
             raise ValueError("This attempt is already finished: " + self.record["attempt_id"])
-        if self.record["task"] in {"code_variant", "code_control"} and outcome not in CODE_OUTCOMES:
+        if self.record["task"] in {"code_variant", "code_control"} and outcome not in CODE_OUTCOMES | NO_RESULT:
             raise ValueError("Unknown code-variant outcome: " + str(outcome))
         self.record.update(outcome=outcome, reasons=list(reasons), artifacts=artifacts, finished_at_utc=now())
         return self.log.write(self.record)
@@ -172,13 +182,20 @@ def validate(record):
             or not isinstance(record["outcome"], str) or not record["outcome"]):
         raise ValueError("Invalid generation attempt record")
     for turn in record["turns"]:
-        if (set(turn) != TURN_FIELDS or not aegis.SHA256.fullmatch(str(turn["request_sha256"]))
+        if (set(turn) - {"api"} != TURN_FIELDS or not aegis.SHA256.fullmatch(str(turn["request_sha256"]))
                 or (turn["response_sha256"] is not None and not aegis.SHA256.fullmatch(str(turn["response_sha256"])))
                 or type(turn["refused"]) is not bool
                 or type(turn["elapsed_seconds"]) not in (int, float) or not math.isfinite(turn["elapsed_seconds"])
                 or turn["elapsed_seconds"] < 0):
             raise ValueError("Invalid turn in attempt " + str(record.get("attempt_id"))
                              + " (durations must be finite, non-negative numbers)")
+        api = turn.get("api")
+        if "api" in turn and (record["mode"] != "api" or not isinstance(api, dict) or set(api) != API_FIELDS
+                              or not isinstance(api["usage"], dict) or type(api["cost_usd"]) not in (int, float)
+                              or not math.isfinite(api["cost_usd"]) or api["cost_usd"] < 0):
+            raise ValueError("Invalid API details in attempt " + str(record.get("attempt_id")))
+        if record["mode"] == "api" and "api" not in turn and record["outcome"] != "API_ERROR":
+            raise ValueError("An answered API turn must name its call: " + str(record.get("attempt_id")))
     if sum(1 for t in record["turns"] if t["kind"] == "repair") != record["repairs"]:
         raise ValueError("Repair count differs from the recorded turns")
     if any(t["refused"] for t in record["turns"]) != (record["outcome"] == "REFUSED"):
@@ -202,7 +219,7 @@ def summary(records):
         # A manual response's duration is the researcher's wait, not model time.
         field = "manual_wait_seconds" if record["mode"] == "manual" else "model_seconds"
         item[field] = round(item[field] + sum(t["elapsed_seconds"] for t in record["turns"]), 3)
-        item["failures"] += record["outcome"] not in {"ACCEPTED", "DUPLICATE"}
+        item["failures"] += record["outcome"] not in {"ACCEPTED", "DUPLICATE"} | NO_RESULT
         item["researcher_changes"] += len(record["researcher_changes"])
     for item in result.values():
         accepted = item["outcomes"].get("ACCEPTED", 0)

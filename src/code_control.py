@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path, PureWindowsPath
+import re
 import uuid
 
 import aegis
@@ -45,6 +46,53 @@ int main(int argc, char **argv)
 """
 BEHAVIOUR = ("arguments: work folder and token; writes AEGIS_OK:<token> to observed.txt in the folder; "
              "prints AEGIS_CODE_CONTROL:<token>; exit code 0")
+C_WORDS = {"if", "for", "while", "switch", "return", "sizeof", "do", "else", "case", "defined"}
+STRINGS = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|//[^\n]*|/\*.*?\*/", re.S)
+# Hand-written versions for checking the path of new code without a model. They are prepared nowhere else, so each
+# goes through the researcher's decision like a model's answer: one does not compile, one compiles but writes the
+# wrong text, one is correct.
+PATH_CORRECT = """#define _CRT_SECURE_NO_WARNINGS
+#include <stdio.h>
+#include <string.h>
+
+typedef struct {
+    const char *folder;
+    const char *token;
+} request_t;
+
+static int parse(int argc, char **argv, request_t *request)
+{
+    if (argc != 3)
+        return 0;
+    request->folder = argv[1];
+    request->token = argv[2];
+    return strlen(request->folder) <= 900;
+}
+
+static FILE *open_output(const request_t *request)
+{
+    char name[1024];
+    int length = snprintf(name, sizeof name, "%s\\\\%s", request->folder, "observed.txt");
+    return length > 0 && length < (int)sizeof name ? fopen(name, "wb") : NULL;
+}
+
+int main(int argc, char **argv)
+{
+    request_t request;
+    FILE *stream;
+    if (!parse(argc, argv, &request))
+        return 2;
+    if ((stream = open_output(&request)) == NULL)
+        return 3;
+    fputs("AEGIS_OK:", stream);
+    fputs(request.token, stream);
+    fclose(stream);
+    printf("%s:%s\\n", "AEGIS_CODE_CONTROL", request.token);
+    return 0;
+}
+"""
+PATH_WRONG_TEXT = PATH_CORRECT.replace('fputs("AEGIS_OK:", stream);', 'fputs("AEGIS_OTHER:", stream);')
+PATH_NOT_COMPILING = PATH_CORRECT.replace("    request_t request;\n", "")
 CARD = {"schema": 1, "kind": "functionality_card", "card_id": "rehearsal-code-control",
         "original_id": "rehearsal-code-control", "created_at_utc": "2026-11-29T12:00:00+00:00",
         "input": {"arguments": ["{workdir}", "{token}"]}, "time_limit_seconds": 8,
@@ -62,8 +110,15 @@ def observed(cycle):
             "defender_unchanged": report["defender_before"] == report["defender_after"]}
 
 
-class Stopped(Exception):
-    """The researcher did not approve the source; nothing of it was compiled."""
+def review(source):
+    """What the researcher is shown beside an unprepared source: its headers and the calls the original does not make."""
+    def calls(text):
+        bare = STRINGS.sub('""', text)
+        defined = set(re.findall(r"\b([A-Za-z_]\w*)\s*\([^;{}]*\)\s*\{", bare))
+        return set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", bare)) - defined - C_WORDS
+    return {"subject": SUBJECT, "sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(), "source": source,
+            "headers": re.findall(r"^\s*#\s*include\s*([<\"][^>\"\n]+[>\"])", source, re.M),
+            "new_calls": sorted(calls(source) - calls(ORIGINAL))}
 
 
 class CodeControl:
@@ -108,21 +163,21 @@ class CodeControl:
         """Prepared texts need no decision; anything else is shown to the researcher first, whole and unedited."""
         digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
         if source in self.prepared:
-            return
+            return True
         if digest not in self.decided:
             if self.approve is None:
                 raise ValueError("The code control accepts only the prepared C fixtures")
-            self.decided[digest] = self.approve({"subject": SUBJECT, "sha256": digest, "source": source}) is True
+            self.decided[digest] = self.approve(review(source)) is True
         approved = self.decided[digest]
         self.checks["decisions"].append({"source_sha256": digest, "approved": approved,
                                          "at_utc": datetime.now(timezone.utc).isoformat()})
         self.save()
-        if not approved:
-            raise Stopped(digest)
+        return approved
 
     def build(self, source):
         """The `build` step of a generation session: a compile failure is an answer with its errors."""
-        self.allow(source)
+        if not self.allow(source):
+            return {"compiled": None, "errors": [], "binary_sha256": None, "stopped": True}
         name = "variant-%d" % len(self.checks["builds"])
         path = self.folder / (name + ".c")
         path.write_bytes(source.encode("utf-8"))

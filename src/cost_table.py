@@ -11,10 +11,12 @@ refused before any output is written. The tables report, per task:
   with numerator and denominator;
 * requests (initial plus repairs), repairs, refusals, attempts without a
   usable result (all but ACCEPTED) and, of those, failures (not counting
-  duplicates);
+  duplicates) and attempts without a model result (no answer, a cut-off answer
+  or code the researcher stopped), which are not failures of the model;
 * model time (adapter-reported response durations; prepared durations in
   simulated mode) and, separately, the researcher's wait for manual
-  responses;
+  responses; for answers through the API also the reported tokens and the cost
+  calculated from them (0 for prepared and manual responses);
 * researcher build-setting changes.
 
 The generation table repeats the outcome counts per original or target. An
@@ -30,7 +32,7 @@ import json
 import sys
 
 import aegis
-from generation_log import CODE_OUTCOMES, GenerationLog
+from generation_log import CODE_OUTCOMES, NO_RESULT, GenerationLog
 
 INCOMPLETE = ("ERROR", "INCONCLUSIVE", "NOT_RUN")
 TASK_NAMES = {"code_variant": "Kodo variantai", "rule": "Taisyklės", "code_control": "Kodo kontrolė",
@@ -48,14 +50,22 @@ def costs(records):
     for record in records:
         item = result.setdefault(record["task"], {
             "attempts": 0, "outcomes": {}, "requests": 0, "repairs": 0, "refusals": 0, "unusable": 0,
-            "failures": 0, "model_seconds": 0.0, "manual_wait_seconds": 0.0, "researcher_changes": 0})
+            "failures": 0, "no_result": 0, "model_seconds": 0.0, "manual_wait_seconds": 0.0, "researcher_changes": 0,
+            "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "modes": []})
         item["attempts"] += 1
         item["outcomes"][record["outcome"]] = item["outcomes"].get(record["outcome"], 0) + 1
         item["requests"] += len(record["turns"])
         item["repairs"] += record["repairs"]
         item["refusals"] += record["outcome"] == "REFUSED"
         item["unusable"] += record["outcome"] != "ACCEPTED"
-        item["failures"] += record["outcome"] not in {"ACCEPTED", "DUPLICATE"}
+        item["failures"] += record["outcome"] not in {"ACCEPTED", "DUPLICATE"} | NO_RESULT
+        item["no_result"] += record["outcome"] in NO_RESULT
+        item["modes"] = sorted({*item["modes"], record["mode"]})
+        for api in (turn["api"] for turn in record["turns"] if "api" in turn):
+            item["input_tokens"] += sum(api["usage"].get(name) or 0 for name in (
+                "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+            item["output_tokens"] += api["usage"].get("output_tokens") or 0
+            item["cost_usd"] = round(item["cost_usd"] + api["cost_usd"], 6)
         seconds = sum(turn["elapsed_seconds"] for turn in record["turns"])
         field = "manual_wait_seconds" if record["mode"] == "manual" else "model_seconds"
         item[field] = round(item[field] + seconds, 3)
@@ -141,8 +151,8 @@ def tables(records, report=None):
         rows.append([task, subject, item["attempts"]] + [item["outcomes"].get(o, 0) for o in outcomes]
                     + [accepted, item["attempts"]])
     out["generation.csv"] = _csv(["task", "subject", "attempts", *outcomes, "usable", "usable_of"], rows)
-    columns = ("attempts", "requests", "repairs", "refusals", "unusable", "failures", "model_seconds",
-               "manual_wait_seconds", "researcher_changes")
+    columns = ("attempts", "requests", "repairs", "refusals", "unusable", "failures", "no_result", "model_seconds",
+               "manual_wait_seconds", "researcher_changes", "input_tokens", "output_tokens", "cost_usd")
     out["costs.csv"] = _csv(["task", *columns, "usable", "usable_of"],
                             [[task, *(item[c] for c in columns), item["usable_share"]["numerator"],
                               item["usable_share"]["denominator"]] for task, item in sorted(figures.items())])

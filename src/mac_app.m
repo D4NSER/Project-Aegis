@@ -1,7 +1,8 @@
 // Local WebKit shell. No HTTP server or remote navigation. The two laboratory passwords are kept
 // only if the operator chooses to, as generic passwords in the macOS login Keychain, which this app
 // creates and is the only program allowed to read without asking. When connecting from the
-// Keychain they go straight to the backend pipe and never reach the web view.
+// Keychain they go straight to the backend pipe and never reach the web view. The API key of the
+// real model is typed only into this app's own window, kept as a third item, and takes the same way.
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 #import <Security/Security.h>
@@ -12,6 +13,7 @@
 static NSString *const AegisKeychainService=AEGIS_KEYCHAIN_SERVICE;
 static NSString *const AegisVMAccount=@"fusion-vm";
 static NSString *const AegisLabAccount=@"aegislab";
+static NSString *const AegisModelAccount=@"anthropic-api";
 
 // Keychain helpers, kept apart from the window so they can be checked against a test service.
 static NSDictionary *AegisKeychainQuery(NSString *service,NSString *account){
@@ -53,10 +55,12 @@ static BOOL AegisKeychainSave(NSString *service,NSString *account,NSString *valu
 }
 
 // What is stored: `saved` when both passwords are there (connecting is possible), `any` while at
-// least one is left (so a partly failed removal can still be finished from the app).
+// least one is left (so a partly failed removal can still be finished from the app); `model` tells
+// whether the API key is there. Values are never part of it.
 static NSDictionary *AegisKeychainState(NSString *service){
     BOOL vm=AegisKeychainHas(service,AegisVMAccount),lab=AegisKeychainHas(service,AegisLabAccount);
-    return @{@"saved":(vm && lab) ? @YES : @NO,@"any":(vm || lab) ? @YES : @NO};
+    return @{@"saved":(vm && lab) ? @YES : @NO,@"any":(vm || lab) ? @YES : @NO,
+        @"model":AegisKeychainHas(service,AegisModelAccount) ? @YES : @NO};
 }
 
 #ifndef AEGIS_KEYCHAIN_SELFTEST
@@ -108,6 +112,36 @@ static NSDictionary *AegisKeychainState(NSString *service){
         if(!vm || !lab){[self reply:identifier ok:NO data:nil error:@"Keychain nepateikė abiejų slaptažodžių."];return;}
         [self writeBackend:@{@"id":identifier ?: @0,@"op":@"research_connect",@"args":@{@"vm_credential":vm,@"lab_credential":lab}}
                 identifier:identifier];
+    }
+}
+- (void)modelKeyMessage:(NSDictionary *)body {
+    NSString *native=body[@"native"];id identifier=body[@"id"];
+    if([native isEqual:@"model_key_enter"]){
+        NSAlert *alert=[NSAlert new];alert.messageText=@"Anthropic API raktas";
+        alert.informativeText=@"Raktas išsaugomas tik šio Mac Keychain ir naudojamas tik kreipiniams į pasirinktą modelį. Jis nerodomas sąsajoje ir neįrašomas į žurnalus ar eksportą.";
+        NSSecureTextField *field=[[NSSecureTextField alloc] initWithFrame:NSMakeRect(0,0,340,24)];
+        field.placeholderString=@"sk-ant-…";alert.accessoryView=field;
+        [alert addButtonWithTitle:@"Išsaugoti"];[alert addButtonWithTitle:@"Atšaukti"];
+        [alert layout];alert.window.initialFirstResponder=field;
+        [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result){
+            NSString *key=[field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            field.stringValue=@"";
+            if(result!=NSAlertFirstButtonReturn){[self reply:identifier ok:YES data:AegisKeychainState(AegisKeychainService) error:nil];return;}
+            if(key.length<20 || key.length>400 || [key rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location!=NSNotFound
+               || ![key canBeConvertedToEncoding:NSASCIIStringEncoding]){
+                [self reply:identifier ok:NO data:nil error:@"Tai nepanašu į API raktą. Raktas neišsaugotas."];return;}
+            if(!AegisKeychainSave(AegisKeychainService,AegisModelAccount,key)){
+                [self reply:identifier ok:NO data:nil error:@"Keychain neišsaugojo API rakto."];return;}
+            [self reply:identifier ok:YES data:AegisKeychainState(AegisKeychainService) error:nil];
+        }];
+    }else if([native isEqual:@"model_key_load"]){
+        NSString *key=AegisKeychainRead(AegisKeychainService,AegisModelAccount);
+        if(!key){[self reply:identifier ok:NO data:nil error:@"Keychain nepateikė API rakto."];return;}
+        [self writeBackend:@{@"id":identifier ?: @0,@"op":@"model_key",@"args":@{@"api_key":key}} identifier:identifier];
+    }else if([native isEqual:@"model_key_delete"]){
+        if(AegisKeychainDelete(AegisKeychainService,@[AegisModelAccount]))
+            [self reply:identifier ok:YES data:AegisKeychainState(AegisKeychainService) error:nil];
+        else [self reply:identifier ok:NO data:nil error:@"Keychain nepašalino API rakto."];
     }
 }
 - (void)send:(NSDictionary *)value {
@@ -202,6 +236,7 @@ static NSDictionary *AegisKeychainState(NSString *service){
     NSDictionary *body=message.body;NSString *native=body[@"native"];
     if([native isEqual:@"quit"]){self.quitting=YES;[NSApp terminate:nil];return;}
     if([native hasPrefix:@"keychain_"]){[self keychainMessage:body];return;}
+    if([native hasPrefix:@"model_key_"]){[self modelKeyMessage:body];return;}
     if([native isEqual:@"pick"]){
         NSString *kind=body[@"kind"];NSNumber *identifier=body[@"id"];
         if(![@[@"collection",@"vm",@"image",@"plan",@"export"] containsObject:kind])return;

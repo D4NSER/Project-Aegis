@@ -11,16 +11,22 @@ import shutil
 import struct
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
+import claude_api
+import code_control
 import guest_research_lab as lab
 import guest_research_scan as grs
 import rehearsal_run
 import run_guard
 import vm_research_lab
+from test_claude_api import KEY, MODEL, Service, message
 from test_research_lab import ACTIVE_F, FakeMonitorLab, FakeVM, LOCAL, TOOLCHAIN, in_f, key
 from test_research_scan import FakeSystem, STATE_A, STATE_F
 
@@ -77,7 +83,8 @@ def built_program(source):
     struct.pack_into("<I", header, 0x3C, 0x40)
     header[0x40:0x44] = b"PE\0\0"
     struct.pack_into("<H", header, 0x44, 0x8664)
-    return bytes(header) + b"AEGIS_CODE_CONTROL" + hashlib.sha256(source).digest()
+    wrong = b"|writes other text|" if b"AEGIS_OTHER:" in source else b""
+    return bytes(header) + b"AEGIS_CODE_CONTROL" + wrong + hashlib.sha256(source).digest()
 
 
 class FakeCodeLab(FakeMonitorLab):
@@ -87,6 +94,8 @@ class FakeCodeLab(FakeMonitorLab):
         result = super().launch(arguments, timeout)
         if b"AEGIS_CODE_CONTROL" in Path(arguments[0]).read_bytes() and self.behave:
             result["stdout"] = "AEGIS_CODE_CONTROL:" + arguments[2] + "\n"
+        if b"|writes other text|" in Path(arguments[0]).read_bytes():
+            (Path(arguments[1]) / "observed.txt").write_text("AEGIS_OTHER:" + arguments[2], encoding="utf-8")
         return result
 
 
@@ -162,7 +171,8 @@ class RehearsalTests(unittest.TestCase):
                       "sdk_version": "10.0.26100.0", "linker_sha256": "f" * 64, "compiler_path": "cl.exe",
                       "compiler": {"name": "MSVC cl.exe (HostARM64, x64 target)", "version": "19.44.35230",
                                    "sha256": "e" * 64}}
-            if b"write_markers" in source:  # the link step cannot resolve the undeclared function
+            undeclared = b"parse(argc, argv, &request)" in source and b"    request_t request;\n" not in source
+            if undeclared or b"write_markers" in source:  # an undeclared name does not build
                 return in_f({**report, "exit_code": 2, "compiled": False, "output": None,
                              "errors": ["control.obj : error LNK2019: unresolved external symbol write_markers"]})
             vm.mkdir(folder)
@@ -425,6 +435,186 @@ class RehearsalTests(unittest.TestCase):
     def finished(self):
         self.whole_run()
         return self.run.root / "accounting.json"
+
+    # --- the two controls answered by the real model (the service is a stand-in) --------------------------
+    def real_run(self, *answers, approve=lambda item: True):
+        """A frozen plan for the real model, with its connection already checked."""
+        patch = mock.patch.object(claude_api, "sdk_version", return_value="2.16.0")
+        patch.start()
+        self.addCleanup(patch.stop)
+        claude_api.save_access(self.panel, MODEL, 5)
+        claude_api.neutral_check(self.panel, key=KEY, transport=Service(message("I received it.")))
+        self.service = Service(*answers)
+        self.reviewed = []
+
+        def decide(item):
+            self.reviewed.append(item)
+            return approve(item)
+        self.run = rehearsal_run.RehearsalRun(self.panel, self.inputs, approve=decide,
+                                              api={"key": KEY, "transport": self.service})
+        self.run.prepare_plan("api")
+        return self.run
+
+    def finish_run(self):
+        self.run.functionality(self.lab)
+        self.run.calibration_av(self.lab, 10)
+        self.run.rules(self.lab)
+        self.run.final_av(self.lab, 10)
+        self.run.final_yara(self.lab)
+        self.run.accounting()
+        return rehearsal_run.validated_result(self.run.root / "accounting.json", self.panel)
+
+    def test_the_real_model_answers_the_two_controls_and_nothing_else(self):
+        wrong, right = code_control.PATH_WRONG_TEXT, code_control.PATH_CORRECT
+        self.real_run(message(rehearsal_run._yara(rehearsal_run.CANDIDATE), model=MODEL + "-20260401"),
+                      message(rehearsal_run._c(wrong)), message(rehearsal_run._c(right)))
+        plan = json.loads((self.run.root / "plan.json").read_text())
+        self.assertEqual((plan["model_source"], plan["model_access"]["model"], plan["model_access"]["limit_usd"]),
+                         ("api", MODEL, 5.0))
+        prepared = json.loads((self.run.root / "plan" / "model-responses.json").read_text())
+        self.assertEqual({k.split(":")[0] for k in prepared}, {"rule"})
+        self.run.model_control(self.lab)
+        # Each received version was shown whole before it was built.
+        self.assertEqual([item["source"] for item in self.reviewed], [wrong, right])
+        result = self.finish_run()
+        self.assertTrue(all(result["comparison"].values()), result["comparison_details"])
+        model = result["model"]
+        self.assertEqual((model["source"], model["prepared_tasks"]), ("api", ["rule"]))
+        self.assertEqual((model["original"]["state"], model["original"]["machine"], model["original"]["functionality"],
+                          model["original"]["realtime_protection"]), ("F", "AMD64", "PASS", False))
+        code, rule = model["controls"]["code"], model["controls"]["rule"]
+        self.assertEqual([(t["status"], t["functionality"], t["reasons"]) for t in code["turns"]],
+                         [("FUNC_FAIL", "FAIL", ["FILE:observed.txt"]), ("ACCEPTED", "PASS", [])])
+        self.assertEqual((rule["turns"][0]["marker"], rule["turns"][0]["changed"], rule["met"], code["met"]),
+                         (True, False, True, True))
+        # The connection check is counted with the calls of the run.
+        self.assertEqual((model["calls"]["all"], model["calls"]["this_run"], model["calls"]["answered"]), (4, 3, 3 + 1))
+        self.assertEqual(model["calls"]["spent_usd"], 4 * 0.0175)
+        self.assertEqual(result["costs"]["code_control"]["modes"], ["api"])
+        self.assertEqual(result["costs"]["rule"]["modes"], ["simulated"])
+        # The export says who answered, carries every attempt and no exchange text; the key is nowhere.
+        import control_panel
+        import zipfile
+        path, target = self.run.root / "accounting.json", Path(self.temp.name) / "real.zip"
+        self.assertEqual(control_panel.export_preview(path, self.panel)["findings"], [])
+        control_panel.export_result(path, self.panel, target)
+        with zipfile.ZipFile(target) as archive:
+            files = {name: archive.read(name).decode("utf-8") for name in archive.namelist()}
+        self.assertIn("tikru modeliu " + MODEL, files["SKAITYK.txt"])
+        exported = json.loads(files["report.json"])["model"]
+        self.assertEqual((len(exported["controls"]["code"]["turns"]), len(exported["calls"]["list"])), (2, 4))
+        # Code the model was shown or sent back stops an export, also without the words around it.
+        (self.run.root / "tables" / "leak.csv").write_text(right)
+        self.assertIn({"file": "tables/leak.csv", "issue": "MODEL_EXCHANGE_TEXT"},
+                      control_panel.export_preview(path, self.panel)["findings"])
+        (self.run.root / "tables" / "leak.csv").unlink()
+        for written in self.panel.rglob("*"):
+            if written.is_file():
+                self.assertNotIn(KEY.encode(), written.read_bytes(), written)
+        # The retention rule also removes the whole received answers, and the result can still be opened.
+        import retention
+        from datetime import datetime, timedelta
+        frozen = datetime.fromisoformat(plan["frozen_at_utc"])
+        retention.cleanup(self.panel, self.run.run_id, retention_days=30, apply=True, now=frozen + timedelta(days=30))
+        self.assertEqual([p for p in (self.run.root / "model" / "api").rglob("*") if p.is_file()], [])
+        self.assertEqual(rehearsal_run.validated_result(path, self.panel)["model"], model)
+
+    def test_a_model_that_does_not_solve_its_tasks_is_a_valid_result(self):
+        loose = message(rehearsal_run._yara(rehearsal_run.LOOSE))
+        self.real_run(loose, loose, loose, loose, message("", stop="refusal"))
+        self.run.model_control(self.lab)
+        result = self.finish_run()
+        self.assertTrue(all(result["comparison"].values()), result["comparison_details"])
+        rule, code = result["model"]["controls"]["rule"], result["model"]["controls"]["code"]
+        self.assertEqual((rule["outcome"], rule["requests"], rule["repairs"], rule["met"]),
+                         ("REJECTED_CHANGED_COPY_MATCH", 4, 3, False))
+        self.assertEqual([(t["marker"], t["changed"]) for t in rule["turns"]], [(True, True)] * 4)
+        self.assertEqual((code["outcome"], code["requests"], code["met"], code["no_model_result"]),
+                         ("REFUSED", 1, False, False))
+        self.assertEqual(len(self.service.bodies), 5)
+
+    def test_a_service_failure_is_not_the_models_result(self):
+        failure = claude_api.CallFailed("APIConnectionError", billed=True)
+        good = message(rehearsal_run._yara(rehearsal_run.CANDIDATE))
+        self.real_run(failure, good, failure, failure, failure)
+        for _ in range(3):  # the first call of the rule control, then two of the code control
+            with self.assertRaises(claude_api.ModelUnavailable):
+                self.run.model_control(self.lab)
+        self.run.model_control(self.lab)
+        result = self.finish_run()
+        code = result["model"]["controls"]["code"]
+        self.assertEqual((code["outcome"], code["no_model_result"]), ("API_ERROR", True))
+        self.assertEqual(result["costs"]["code_control"]["failures"], 0)
+        self.assertEqual(result["model"]["controls"]["rule"]["outcome"], "ACCEPTED")
+        self.assertEqual([c["status"] for c in result["model"]["calls"]["list"]],
+                         ["ANSWERED", "FAILED", "ANSWERED", "FAILED", "FAILED", "FAILED"])
+
+    def test_a_laboratory_fault_never_buys_another_answer(self):
+        self.real_run(message(rehearsal_run._yara(rehearsal_run.CANDIDATE)),
+                      message(rehearsal_run._c(code_control.PATH_CORRECT)))
+        real, failed = self.lab.build, []
+
+        def failing(path, **options):
+            if not options["compiled_only"] and not failed:
+                failed.append(True)
+                raise ValueError("The VM step stopped")
+            return real(path, **options)
+        with mock.patch.object(self.lab, "build", failing), self.assertRaisesRegex(ValueError, "VM step stopped"):
+            self.run.model_control(self.lab)
+        _, code = self.run.model_control(self.lab)
+        self.assertEqual(code["outcome"], "ACCEPTED")
+        # Two calls in all, and the researcher's decision about the same code was not asked again.
+        self.assertEqual((len(self.service.bodies), len(self.reviewed)), (2, 1))
+
+    def test_stopped_code_is_never_built(self):
+        self.real_run(message(rehearsal_run._yara(rehearsal_run.CANDIDATE)),
+                      message(rehearsal_run._c(code_control.PATH_CORRECT)), approve=lambda item: False)
+        builds = len(self.builds)
+        _, code = self.run.model_control(self.lab)
+        self.assertEqual(code["outcome"], "RESEARCHER_STOPPED")
+        self.assertEqual(len(self.builds), builds + 1)  # the original only
+        self.assertTrue(self.finish_run()["model"]["controls"]["code"]["no_model_result"])
+
+    def test_the_new_code_path_is_checked_with_hand_written_versions(self):
+        import research_session
+        session = research_session.ResearchSession(self.panel, {"guest_username": "AegisLab"})
+        self.addCleanup(session.disconnect)
+        session.lab = self.lab
+        shown = []
+
+        def researcher():
+            deadline = time.monotonic() + 20
+            while len(shown) < 3 and time.monotonic() < deadline:
+                item = session.review
+                if item and (not shown or shown[-1] != item["sha256"]):
+                    shown.append(item["sha256"])
+                    with self.assertRaisesRegex(ValueError, "nebelaukia"):
+                        session.submit("approve", "0" * 64)
+                    session.submit("approve", item["sha256"])
+                time.sleep(0.005)
+        thread = threading.Thread(target=researcher)
+        thread.start()
+        session.check_code_path(self.inputs)
+        thread.join()
+        result = research_session.step_results(self.panel)[1]["code_path"]
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["summary"], "Be modelio · COMPILE_FAIL → FUNC_FAIL → ACCEPTED")
+        self.assertEqual(len(set(shown)), 3)
+        (folder,) = (self.panel / "research-lab" / "code-checks").glob("path-*")
+        expected = json.loads((folder / "expected.json").read_text())
+        self.assertIsNone(expected["model"])
+        self.assertEqual(json.loads((folder / "setup" / "setup.json").read_text())["mode"], "simulated")
+        self.assertFalse((self.panel / "model-calls").exists())
+
+    def test_a_stopped_decision_is_not_written_down(self):
+        import research_session
+        session = research_session.ResearchSession(self.panel, {"guest_username": "AegisLab"})
+        self.addCleanup(session.disconnect)
+        threading.Timer(0.1, lambda: session.submit("cancel")).start()
+        with self.assertRaisesRegex(ValueError, "sprendimas dėl kodo neįrašytas"):
+            session.approve(code_control.review(code_control.PATH_CORRECT))
+        self.assertIsNone(session.review)
+
 
     def test_the_app_lists_and_checks_a_finished_run(self):
         import control_panel

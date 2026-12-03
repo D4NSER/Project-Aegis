@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 
+import claude_api
 import control_panel as service
 import research_session
 from control_workspace import CONTROLS, ControlWorkspace
@@ -91,8 +92,9 @@ class NativeSession(VMControlWindow):
 
 OPERATIONS={'refresh','demo','collection_load','catalog_check','plan','result','export','export_preview',
     'open_results','open_result','mount','open_vm','settings','local_control','lab_connect',
-    'lab_action','lab_close','close','research_connect','research_action','research_close','open_research'}
-RESEARCH_ACTIONS={'step','continue','cancel','rehearsal'}
+    'lab_action','lab_close','close','research_connect','research_action','research_close','open_research',
+    'model_key','model_access'}
+RESEARCH_ACTIONS={'step','continue','cancel','rehearsal','rehearsal_api','approve','stop','model_check'}
 
 
 def invalid_reason(exc):
@@ -160,8 +162,17 @@ class DesktopBackend:
             if not self.research:raise ValueError('Pirmiausia prisijunk prie laboratorijos.')
             action=args.get('action')
             if action not in RESEARCH_ACTIONS:raise ValueError('Neatpažintas laboratorijos veiksmas.')
-            self.research.submit(action,args.get('step') if action in {'step','rehearsal'} else None)
+            self.research.submit(action,args.get('step') if action in {'step','rehearsal','rehearsal_api'} else
+                args.get('sha256') if action in {'approve','stop'} else None)
             return self.research.snapshot()
+        if op=='model_key':
+            # Comes from the native window only; the session keeps it in memory and never returns it.
+            if not self.research:raise ValueError('Pirmiausia prisijunk prie laboratorijos.')
+            self.research.set_model_key(args.pop('api_key',None))
+            return self.research.snapshot()
+        if op=='model_access':
+            claude_api.save_access(self.workspace.root,args.get('model'),args.get('limit_usd'))
+            return self.research_view()
         if op=='research_close':
             if self.research:self.research.disconnect();self.research=None
             return self.research_view()

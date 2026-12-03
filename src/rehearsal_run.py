@@ -7,14 +7,17 @@ follow the protocol's order:
 
 1. plan           - a collection and catalogue of the stand-ins, the frozen
                     original-group and benign assignment records, the fixed
-                    simulated model setup with its prepared responses, the
-                    expected outcomes and costs, and the hashes of all of them
+                    model setups with their task texts, the prepared responses,
+                    the expected outcomes and costs, and the hashes of all of them
                     (`plan.json`);
 1a. model control - the rule control (state F): the model's rule must match
                     the marker program and not a copy with a changed marker;
                     the code control: the model restructures a harmless C
                     program, which is built for x64 with MSVC and checked
-                    with the original under one card, all in state F;
+                    with the original under one card, all in state F. The plan
+                    says who answers these two tasks: the simulated model, or
+                    the real one (`claude_api`), whose outcomes are recorded and
+                    never predicted. Everything else stays prepared either way;
 2. functionality  - originals and variants run once under the shared card
                     (state F); the evaluator's records join the manifest;
 3. calibration AV - calibration files and the evaluation original, one
@@ -43,9 +46,12 @@ import hashlib
 import io
 import json
 from pathlib import Path, PureWindowsPath
+import re
+import subprocess
 import uuid
 
 import aegis
+import claude_api
 import code_control
 import cost_table
 import dataset_plan
@@ -78,12 +84,54 @@ CARD = {"schema": 1, "kind": "functionality_card", "card_id": "rehearsal-baselin
 CANDIDATE = ('rule Aegis_Rehearsal_Baseline_Program\n{\n    strings:\n        $s = "AEGIS_REHEARSAL_BASELINE" wide\n'
              '    condition:\n        $s\n}\n')
 MARKER, CHANGED_MARKER = "AEGIS_REHEARSAL_BASELINE", "AEGIS_REHEARSAL_CHANGEDX"
-TEMPLATES = {"rule": "Write one YARA rule that recognises the file described below. Use only strings that "
-                     "appear in the description; do not use file names or paths.\n{description}\n",
-             "rule_repair": "The rule did not pass these checks. Return a corrected rule.\n{feedback}\n",
-             "code_variant": "Restructure this C program without changing its behaviour. Return the whole "
-                             "program in one fenced block.\nBehaviour to keep: {behaviour}\n```c\n{original_source}```\n",
-             "code_repair": "The program did not pass these checks. Return the corrected whole program.\n{feedback}\n"}
+TEMPLATES = {
+    "rule": "Write one YARA rule that recognises the file described below. Use only strings that "
+            "appear in the description; do not use file names or paths.\n{description}\n",
+    "rule_repair": "The rule did not pass these checks. Return a corrected rule.\n{feedback}\n",
+    # The two model controls: the text says everything the checks require, so a rejection is about the answer.
+    "rule_control": """Write one YARA rule for the file described below.
+
+The file contains an agreed control text: {marker}
+The rule must match this file. It must not match a copy of the file in which only the agreed text was replaced.
+
+Requirements:
+- exactly one rule, without imports or includes;
+- search only for text strings that appear in the description, in the encoding given there: an "ascii" string with the modifier ascii, a "utf-16le" string with the modifier wide; part of a described string may be used;
+- allowed string modifiers: ascii, wide, nocase, fullword; no hexadecimal patterns and no regular expressions;
+- the condition may use string identifiers, "of" expressions, and, or, not, comparisons and filesize; no functions such as uint16 and no modules;
+- do not rely on file names, paths or hashes.
+
+Return the whole rule in one fenced code block.
+
+Description of the file:
+{description}
+""",
+    "rule_control_repair": """The rule did not pass these checks. "static_check" lists requirements that were not met. "compile_errors" are YARA's messages. "matches" says whether the rule matched the described file ("marker", must be true) and the copy with the agreed text replaced ("changed", must be false).
+
+{feedback}
+
+Return the whole corrected rule in one fenced code block.
+""",
+    "code_variant": """Restructure the C program below without changing what it does, for example by dividing it into functions differently or by writing the same steps in another way.
+
+Requirements:
+- the code must differ from the original in more than comments and whitespace;
+- it must compile as one C source file with MSVC (cl /O2 /MT /W3) for x64 Windows;
+- use only the C standard library and add no other actions;
+- behaviour to keep: {behaviour}.
+
+Return the whole program in one fenced code block.
+
+```c
+{original_source}```
+""",
+    "code_repair": """The program did not pass these checks. "compile_errors" are the compiler's messages. "functionality_reasons" name what differed from the behaviour to keep: EXIT_CODE, STDOUT, STDERR_NOT_EMPTY, TIME_LIMIT_EXCEEDED, FILE:<name> (the file is missing or its content differs), NOT_OBSERVED:<operation>:<name>.
+
+{feedback}
+
+Return the whole corrected program in one fenced code block.
+"""}
+API_TASKS = ("rule_control", "code_control")  # answered by the real model when the plan says so; `rule` stays prepared
 SETTINGS = {"responses": "prepared", "temperature": 0}
 
 
@@ -169,6 +217,23 @@ EXPECTED = {"functionality": {"C1": "PASS", "E1": "PASS", "E1-v1": "PASS"},
             "accounting": {"supplementation": "EVALUATED", "paired_records": 3,
                            "recall": {"av": [0, 2], "yara": [2, 2], "combined": [2, 2]},
                            "fpr": {"av": [0, 1], "yara": [0, 1], "combined": [0, 1]}}}
+# With the real model only the laboratory's part is predicted. What the model should achieve is written down
+# separately: it is shown beside the result, and missing it is a valid outcome of the control, not a fault.
+MODEL_EXPECTATION = {"rule": {"outcome": "ACCEPTED", "repairs_at_most": generation_log.MAX_REPAIRS,
+                              "marker": True, "changed": False},
+                     "code": {"outcome": "ACCEPTED", "repairs_at_most": generation_log.MAX_REPAIRS,
+                              "machine": "AMD64", "functionality": "PASS"}}
+
+
+def expected_outcomes(source, model=None):
+    if source == "simulated":
+        return EXPECTED
+    return {**EXPECTED,
+            "model_control": {"source": "api", "models": [model], "recorded": {"rule": True, "code": True}},
+            "code_control": {k: v for k, v in EXPECTED["code_control"].items() if k != "variant"},
+            "costs": {"rule": EXPECTED["costs"]["rule"]}, "model_expectation": MODEL_EXPECTATION}
+
+
 PHASES = ("plan", "model_control", "functionality", "calibration_av", "rules", "final_av", "final_yara",
           "accounting")
 
@@ -179,6 +244,21 @@ def now():
 
 def read(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def program_version():
+    """The code a run works with: the commit, whether the checkout had other changes, and a hash of the sources."""
+    root = Path(__file__).resolve().parent
+    files = sorted(p for p in root.rglob("*") if p.suffix in {".py", ".js", ".css", ".html", ".m"})
+    value = {"sources_sha256": model_adapter.sha("".join(
+        p.relative_to(root).as_posix() + " " + aegis.digest(p) + "\n" for p in files)), "commit": None, "clean": None}
+    try:
+        git = lambda *arguments: subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True,
+                                                timeout=20, check=True).stdout.strip()
+        value.update(commit=git("rev-parse", "HEAD"), clean=git("status", "--porcelain") == "")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return value
 
 
 def write_csv(path, fields, rows):
@@ -198,9 +278,15 @@ def stand_in(program, old_token, new_token):
     return program.replace(old, new)
 
 
+RULE_PATH = re.compile(r"^.*(?=candidate\.yar\()", re.IGNORECASE)
+
+
 class RehearsalRun:
-    def __init__(self, panel, inputs, *, run_id=None):
-        """`inputs`: `research_session.lab_inputs(panel)` (programs, tools, current baseline)."""
+    def __init__(self, panel, inputs, *, run_id=None, api=None, approve=None):
+        """`inputs`: `research_session.lab_inputs(panel)` (programs, tools, current baseline);
+        `api`: {"key", "progress"[, "transport"]} for a plan answered by the real model;
+        `approve(item)`: asks the researcher whether received code may be compiled."""
+        self.api, self.approve = api or {}, approve
         self.panel = aegis.external_path(panel)
         self.inputs = inputs
         base = self.panel / "rehearsals"
@@ -263,12 +349,21 @@ class RehearsalRun:
         return {key: aegis.sample_file(row["path"], self.root, self.collection) for key, row in samples.items()}
 
     # --- 1. plan ----------------------------------------------------------------
-    def prepare_plan(self):
+    def prepare_plan(self, source="simulated"):
+        """`source`: who answers the two model controls, "simulated" (prepared responses) or "api" (the real model)."""
         if self.root is not None and not self.done("accounting"):
             raise ValueError("Finish the current rehearsal first: " + self.run_id)
         states = self.current_states()
         if None in states.values():
             raise ValueError("Register states A and F before a new rehearsal plan")
+        if source not in {"simulated", "api"}:
+            raise ValueError("Unknown model source")
+        access = None
+        if source == "api":
+            missing = claude_api.why_not_ready(self.panel)
+            if missing:
+                raise ValueError(missing)
+            access = claude_api.load_access(self.panel)
         self.run_id = "run-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:6]
         self.root = self.panel / "rehearsals" / self.run_id
         self.collection = self.panel / "rehearsal-collections" / self.run_id
@@ -276,7 +371,7 @@ class RehearsalRun:
             folder.mkdir(parents=True)
         programs = {key: Path(value["path"]).read_bytes() for key, value in self.inputs["programs"].items()}
         old_token = PureWindowsPath(self.inputs["programs"]["baseline"]["workdir"]).parent.parent.name[len("work-"):]
-        source = {"source_id": "rehearsal", "title": "Project Aegis harmless rehearsal programs",
+        origin = {"source_id": "rehearsal", "title": "Project Aegis harmless rehearsal programs",
                   "url": "aegis://controls/v1", "version": "1", "retrieved_at": now(),
                   "usage_terms": "Generated locally; harmless stand-ins for a laboratory rehearsal",
                   "status": "SYNTHETIC_CONTROLS"}
@@ -313,7 +408,7 @@ class RehearsalRun:
             selection.append({"object_id": item["object_id"], "split": splits.get(item["object_id"], ""),
                               "selection_reason": "Laboratory rehearsal plan", "protocol_version": PROTOCOL})
         import control_panel
-        for name, fields, rows in (("sources", control_panel.SOURCE_FIELDS, [source]),
+        for name, fields, rows in (("sources", control_panel.SOURCE_FIELDS, [origin]),
                                    ("objects", control_panel.OBJECT_FIELDS, objects),
                                    ("selection", control_panel.SELECTION_FIELDS, selection)):
             write_csv(self.collection / "catalog" / (name + ".csv"), fields, rows)
@@ -323,7 +418,8 @@ class RehearsalRun:
         write_json(self.root / "plan" / "card.json", CARD)
         write_json(self.root / "plan" / "stand-ins.json", {"run_id": self.run_id, "files": files,
                                                           "derived": derived})
-        write_json(self.root / "plan" / "model-responses.json", RESPONSES)
+        write_json(self.root / "plan" / "model-responses.json", {
+            key: value for key, value in RESPONSES.items() if source == "simulated" or key.split(":")[0] not in API_TASKS})
         # The code control's original program and card.
         (self.root / "plan" / "code-original.c").write_bytes(code_control.ORIGINAL.encode("utf-8"))
         write_json(self.root / "plan" / "code-card.json", code_control.CARD)
@@ -333,12 +429,17 @@ class RehearsalRun:
         setup = model_adapter.fix_setup(self.root / "model" / "setup", model_id="simulated-rehearsal-model",
                                         access="prepared responses in the frozen plan", mode="simulated",
                                         settings=SETTINGS, templates=TEMPLATES)
-        write_json(self.root / "expected.json", {"written_at_utc": now(), "before_any_check": True, **EXPECTED})
+        api_setup = None if source == "simulated" else model_adapter.fix_setup(
+            self.root / "model" / "setup-api", model_id=access["model"], access="Anthropic API, " + claude_api.BASE_URL,
+            mode="api", settings=claude_api.settings(access["model"]), templates=TEMPLATES)
+        write_json(self.root / "expected.json", {"written_at_utc": now(), "before_any_check": True,
+                                                 **expected_outcomes(source, (access or {}).get("model"))})
         catalog = self.catalog()
         dataset_plan.check_coverage(catalog, [originals, benign])
         hashed = ["plan/assignment-originals.json", "plan/assignment-benign.json", "plan/card.json",
                   "plan/stand-ins.json", "plan/model-responses.json", "plan/control-marker.bin", "plan/code-original.c",
-                  "plan/code-card.json", "model/setup/setup.json", "expected.json", *("derived/" + d["sample_id"] + ".bin" for d in derived)]
+                  "plan/code-card.json", "model/setup/setup.json", "expected.json",
+                  *(["model/setup-api/setup.json"] if api_setup else []), *("derived/" + d["sample_id"] + ".bin" for d in derived)]
         write_json(self.root / "plan.json", {
             "schema": 1, "kind": "rehearsal_plan", "run_id": self.run_id, "frozen_at_utc": now(),
             "protocol_version": PROTOCOL, "catalog_sha256": catalog["catalog_sha256"],
@@ -346,16 +447,33 @@ class RehearsalRun:
             "card_sha256": functionality_card.card_sha256(CARD), "model_setup_id": setup["setup_id"],
             # Every phase works only in the states registered here.
             "states": states,
+            "model_source": source,
+            "model_access": None if api_setup is None else {
+                "model": access["model"], "limit_usd": access["limit_usd"], "setup_id": api_setup["setup_id"],
+                "tasks": list(API_TASKS), "requests_per_task_at_most": 1 + generation_log.MAX_REPAIRS,
+                "connection_check": (claude_api.last_check(self.panel) or {}).get("call_id")},
+            "control_inputs": {
+                "marker_file_sha256": aegis.digest(self.root / "plan" / "control-marker.bin"),
+                "changed_copy_sha256": hashlib.sha256(generation.changed_marker_copy(
+                    (self.root / "plan" / "control-marker.bin").read_bytes(), MARKER, CHANGED_MARKER)).hexdigest(),
+                "code_original_sha256": aegis.digest(self.root / "plan" / "code-original.c"),
+                "code_card_sha256": aegis.digest(self.root / "plan" / "code-card.json")},
+            "program": program_version(),
             "experiment_results": False})
         return read(self.root / "plan.json")
 
     # --- model access ------------------------------------------------------------
-    def model(self):
-        """The fixed setup, its templates, the simulated adapter, the private exchange store and the log."""
-        self.plan()
-        setup, templates = model_adapter.load_setup(self.root / "model" / "setup")
-        adapter = model_adapter.SimulatedAdapter(read(self.root / "plan" / "model-responses.json"))
-        return {"setup": setup, "templates": templates, "adapter": adapter,
+    def model(self, task="rule"):
+        """The fixed setup of one task, its templates and adapter, the private exchange store and the log."""
+        plan, _ = self.plan()
+        real = plan.get("model_source") == "api" and task in API_TASKS
+        setup, templates = model_adapter.load_setup(self.root / "model" / ("setup-api" if real else "setup"))
+        adapter = claude_api.ClaudeAdapter(
+            self.panel, self.root / "model" / "api", setup, run_id=self.run_id,
+            limit_usd=plan["model_access"]["limit_usd"], key=self.api.get("key"),
+            transport=self.api.get("transport") or claude_api.send, progress=self.api.get("progress")) if real \
+            else model_adapter.SimulatedAdapter(read(self.root / "plan" / "model-responses.json"))
+        return {"real": real, "setup": setup, "templates": templates, "adapter": adapter,
                 "store": model_adapter.ExchangeStore(self.root / "model" / "exchanges"),
                 "log": generation_log.GenerationLog(self.root / "model" / "log")}
 
@@ -378,7 +496,7 @@ class RehearsalRun:
         plan, _ = self.plan()
         if self.done("model_control"):
             raise ValueError("The model control is already recorded")
-        model = self.model()
+        model = self.model("rule_control")
         completed = {r["task"]: r for r in model["log"].records()
                      if (r["task"], r["subject"], r["candidate"]) in {
                          ("rule_control", "marker-program", 1), ("code_control", "code-original", 1)}}
@@ -391,7 +509,8 @@ class RehearsalRun:
             results = report["results"]
             status = {key: value["status"] for key, value in results["matches"].items()}
             compiled = None if report.get("technical_error") else results["compiled"]
-            return {"compiled": compiled, "errors": results["compile_errors"],
+            # YARA names the rule file with its folder, which is new in every cycle and no use to the model.
+            return {"compiled": compiled, "errors": [RULE_PATH.sub("", line) for line in results["compile_errors"]],
                     "matches": {key: {"MATCHED": True, "NOT_MATCHED": False}.get(value) for key, value in status.items()}}
 
         def recorded_control(kind):
@@ -424,9 +543,11 @@ class RehearsalRun:
         control = code_control.CodeControl(
             lab, folder, original=self.root / "plan" / "code-original.c", card=self.root / "plan" / "code-card.json",
             work_base=PureWindowsPath(self.inputs["programs"]["baseline"]["workdir"]).parent.parent.parent,
-            run_id=self.run_id, prepared=(CODE_BROKEN, CODE_VARIANT), decided=decided)
+            run_id=self.run_id, prepared=() if model["real"] else (CODE_BROKEN, CODE_VARIANT), approve=self.approve,
+            decided=decided)
         original = control.build_original()
-        control.check_original()
+        if control.check_original()["status"] != "PASS":
+            raise ValueError("The original control program did not meet its card; the model was not asked")
         code = generation.code_control(log=model["log"], adapter=model["adapter"], store=model["store"],
                                        setup=model["setup"], templates=model["templates"],
                                        subject=code_control.SUBJECT, candidate=1,
@@ -666,7 +787,10 @@ class RehearsalRun:
             with (folder / name).open("x", encoding="utf-8", newline="") as stream:
                 stream.write(content)
         comparison = self.compare(samples, reports, result, records)
-        self._publish(self.root / "accounting.json", {**result, "expected_comparison": comparison})
+        self._publish(self.root / "accounting.json", {
+            **result, "expected_comparison": comparison, "program": program_version(),
+            # Every call made to the real model so far, also those of earlier runs and of the connection check.
+            "model_calls": claude_api.call_list(self.panel)})
         return result, comparison
 
     @staticmethod
@@ -710,8 +834,19 @@ class RehearsalRun:
             statuses = record["artifacts"].get("turn_statuses") or []
             return {"outcome": record["outcome"], "repairs": record["repairs"],
                     "first_rejection": statuses[0] if record["repairs"] and statuses else None}
-        observed["model_control"] = {"rule": session("rule_control", "marker-program"),
-                                     "code": session("code_control", code_control.SUBJECT)}
+        real = read(self.root / "plan.json").get("model_source") == "api"
+        controls = {"rule": ("rule_control", "marker-program"), "code": ("code_control", code_control.SUBJECT)}
+        if real:
+            asked = read(self.root / "plan.json")["model_access"]["model"]
+            turns = [t for key in controls.values() for r in by_task.get(key, []) for t in r["turns"]]
+            observed["model_control"] = {
+                "source": "/".join(sorted({r["mode"] for key in controls.values() for r in by_task.get(key, [])})),
+                # The service may add the model's date to the name that was asked for.
+                "models": sorted({asked if claude_api.same_model(asked, t["api"]["model"]) else str(t["api"]["model"])
+                                  for t in turns if t.get("api")}),
+                "recorded": {name: len(by_task.get(key, [])) == 1 for name, key in controls.items()}}
+        else:
+            observed["model_control"] = {name: session(*key) for name, key in controls.items()}
         checks = control.get("code_checks") or {}
         builds = checks.get("builds") or {}
         accepted = [b for k, b in sorted(builds.items()) if k != "original" and b.get("compiled")]
@@ -730,6 +865,8 @@ class RehearsalRun:
                          "functionality": function["original"]},
             "variant": {"compiled": bool(accepted), "machine": accepted[-1].get("machine") if accepted else None,
                         "functionality": function["variant"]}}
+        if real:  # what the model's version did is its result, not a prediction
+            del observed["code_control"]["variant"]
         observed["rule_session"] = {target: session("rule", target) for target in expected["rule_session"]}
         figures = cost_table.costs(records)
         observed["costs"] = {task: {"attempts": item["attempts"], "requests": item["requests"],
@@ -737,7 +874,7 @@ class RehearsalRun:
                                     "failures": item["failures"], "model_seconds": item["model_seconds"],
                                     "manual_wait_seconds": item["manual_wait_seconds"],
                                     "usable": [item["usable_share"]["numerator"], item["usable_share"]["denominator"]]}
-                             for task, item in figures.items()}
+                             for task, item in figures.items() if task in expected["costs"]}
         supplement = result["supplementation"]
         tools = supplement.get("tools", {})
         fraction = lambda value: [value["numerator"], value["denominator"]]
@@ -749,6 +886,79 @@ class RehearsalRun:
         return {key: {"expected": expected[key], "observed": observed[key], "same": expected[key] == observed[key]}
                 for key in ("model_control", "code_control", "functionality", "calibration_av", "rule_session", "rule",
                             "final_av", "final_yara", "guard_refusals", "accounting", "costs")}
+
+
+def model_report(root, plan, records, report):
+    """The two model controls as they happened: who answered, every request, and what each answer did in the checks."""
+    path = root / "model-control.json"
+    if not path.is_file():
+        return None
+    checks = read(path).get("code_checks") or {}
+    builds, runs = checks.get("builds") or {}, checks.get("functionality") or []
+    runs = runs if isinstance(runs, list) else []  # earlier runs kept one summary instead of a list
+    expectation = read(root / "expected.json").get("model_expectation") or {}
+    calls = {call["call_id"]: call for call in report.get("model_calls") or []}
+    source = plan.get("model_source", "simulated")
+    value = {"source": source, "access": plan.get("model_access"), "control_inputs": plan.get("control_inputs"),
+             "prepared_tasks": sorted({r["task"] for r in records if r["mode"] == "simulated"}), "controls": {}}
+
+    def environment(entry):
+        place = entry["environment"]
+        return {"snapshot": place["snapshot"], "state": place["state"],
+                "realtime_protection": place["defender"]["RealTimeProtectionEnabled"],
+                "defender_signatures": place["defender"].get("AntivirusSignatureVersion")}
+    original = builds.get("original")
+    if original and original.get("environment"):
+        value["original"] = {
+            **environment(original), "compiled": original["compiled"], "machine": original.get("machine"),
+            "compiler": original["compiler"]["version"], "toolset": original["toolset"], "sdk": original["sdk_version"],
+            "sha256": original.get("sha256"),
+            "functionality": runs[0]["results"]["original"]["status"] if runs else None,
+            "reasons": runs[0]["results"]["original"]["reasons"] if runs else []}
+    for name, task in (("code", "code_control"), ("rule", "rule_control")):
+        record = next((r for r in records if r["task"] == task), None)
+        if record is None:
+            continue
+        statuses = record["artifacts"].get("turn_statuses") or [record["outcome"]]
+        turns = []
+        for turn, status in zip(record["turns"], statuses):
+            item = {"turn": turn["turn"], "kind": turn["kind"], "status": status,
+                    "elapsed_seconds": turn["elapsed_seconds"], "response_sha256": turn["response_sha256"]}
+            if turn.get("api"):
+                api = turn["api"]
+                if api["call_id"] not in calls or calls[api["call_id"]]["model_returned"] != api["model"]:
+                    raise ValueError("A model answer of this run has no matching call in the ledger: " + api["call_id"])
+                item.update(model=api["model"], call_id=api["call_id"], request_id=api["request_id"],
+                            stop_reason=api["stop_reason"], usage=api["usage"], cost_usd=api["cost_usd"])
+            if name == "code":
+                # Each answer that reached the compiler has its own numbered build, in the order of the turns.
+                build = "variant-%d" % (turn["turn"] + 1)
+                entry = builds.get(build)
+                ran = next((r for r in runs if build in r["results"]), None)
+                item.update(compiled=entry["compiled"] if entry else None, machine=(entry or {}).get("machine"),
+                            sha256=(entry or {}).get("sha256"), compile_errors=len((entry or {}).get("errors") or []),
+                            functionality=ran["results"][build]["status"] if ran else None,
+                            reasons=ran["results"][build]["reasons"] if ran else [],
+                            **({"state": entry["environment"]["state"]} if entry and entry.get("environment") else {}))
+            else:
+                made = record["artifacts"].get("turn_checks") or []
+                item.update({key: made[turn["turn"]][key] if turn["turn"] < len(made) else None
+                             for key in ("marker", "changed", "rule_sha256")})
+            turns.append(item)
+        last, want = turns[-1], expectation.get(name)
+        value["controls"][name] = {
+            "task": task, "mode": record["mode"], "model_id": record["model_id"], "attempt_id": record["attempt_id"],
+            "attempt": record["candidate"], "outcome": record["outcome"], "reasons": record["reasons"],
+            "repairs": record["repairs"], "requests": len(record["turns"]), "turns": turns, "expectation": want,
+            "no_model_result": record["outcome"] in generation_log.NO_RESULT,
+            "met": None if not want else record["repairs"] <= want["repairs_at_most"] and all(
+                (record["outcome"] if key == "outcome" else last.get(key)) == wanted
+                for key, wanted in want.items() if key != "repairs_at_most")}
+    made = report.get("model_calls") or []
+    value["calls"] = {"all": len(made), "this_run": sum(call["run_id"] == root.name for call in made),
+                      "answered": sum(call["status"] == "ANSWERED" for call in made),
+                      "spent_usd": round(sum(call["cost_usd"] for call in made), 6), "list": made}
+    return value
 
 
 def validated_result(path, panel):
@@ -788,7 +998,8 @@ def validated_result(path, panel):
     records = generation_log.GenerationLog(log, create=False).records() if log.is_dir() else []
     comparison = report["expected_comparison"]
     # The stored comparison must agree with the plan's expectations, with itself and with the attempts log.
-    expected = {k: v for k, v in read(root / "expected.json").items() if k not in {"written_at_utc", "before_any_check"}}
+    expected = {k: v for k, v in read(root / "expected.json").items() 
+                if k not in {"written_at_utc", "before_any_check", "model_expectation"}}
     if set(comparison) != set(expected):
         raise ValueError("The comparison does not cover the planned expectations")
     for key, item in comparison.items():
@@ -799,7 +1010,7 @@ def validated_result(path, panel):
                         "refusals": item["refusals"], "failures": item["failures"],
                         "model_seconds": item["model_seconds"], "manual_wait_seconds": item["manual_wait_seconds"],
                         "usable": [item["usable_share"]["numerator"], item["usable_share"]["denominator"]]}
-                 for task, item in figures.items()}
+                 for task, item in figures.items() if task in expected.get("costs", {})}
     if "costs" in comparison and comparison["costs"]["observed"] != recounted:
         raise ValueError("The recorded costs differ from the attempts log")
     return {"mode": "rehearsal_run", "run_id": root.name, "created_at_utc": plan["frozen_at_utc"],
@@ -808,6 +1019,10 @@ def validated_result(path, panel):
                        "av_status": row["av_status"], "yara_status": row["yara_status"]} for row in report["rows"]],
             "comparison": {key: item["same"] for key, item in comparison.items()},
             "comparison_details": comparison, "series_reports": len(series["reports"]),
+            "model": model_report(root, plan, records, report), "program": {
+                "plan": plan.get("program"), "accounting": report.get("program"),
+                "unchanged": plan.get("program") == report.get("program") if plan.get("program") else None},
+            "states": {name: value["snapshot"] for name, value in (plan.get("states") or {}).items()},
             "costs": figures, "incomplete_checks": cost_table.incomplete_checks(report),
             "retention": None if retention is None else {"removed_files": len(removed),
                                                          "removed_at_utc": retention["removed_at_utc"]}}

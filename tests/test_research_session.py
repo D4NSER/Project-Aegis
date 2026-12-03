@@ -11,12 +11,15 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
+import claude_api
 import research_session
 from desktop_backend import DesktopBackend
+from test_claude_api import KEY, MODEL, Service, message
 from test_research_lab import ACTIVE_F, FakeVM, LOCAL, STATE_A, STATE_F, TOOLCHAIN, register_states
 
 SNAPSHOT = "Aegis-Inert-" + "5" * 16
@@ -166,8 +169,13 @@ class SessionTests(unittest.TestCase):
         self.session.submit("connect", ("vm-fixture", "lab-fixture"))
         view = self.settle()
         phases = {p["id"]: p for p in view["rehearsal"]["phases"]}
-        self.assertTrue(phases["plan"]["allowed"])
-        self.assertFalse(any(p["allowed"] for key, p in phases.items() if key != "plan"))
+        # A plan names both VM states, so it is not offered before they are registered.
+        self.assertFalse(any(p["allowed"] for p in phases.values()))
+        with self.assertRaisesRegex(ValueError, "užregistruok būsenas"):
+            self.session.submit("rehearsal", "plan")
+        register_states(self.panel)
+        phases = {p["id"]: p for p in self.session.snapshot()["rehearsal"]["phases"]}
+        self.assertEqual([key for key, p in phases.items() if p["allowed"]], ["plan"])
         with self.assertRaisesRegex(ValueError, "iš eilės"):
             self.session.submit("rehearsal", "functionality")
         self.assertFalse(self.session.lab_ready())
@@ -179,6 +187,50 @@ class SessionTests(unittest.TestCase):
             (run / name).write_text(json.dumps({"expected_comparison": {}}))
         phases = {p["id"]: p for p in research_session.rehearsal_view(self.panel)["phases"]}
         self.assertEqual([key for key, p in phases.items() if p["next"]], ["plan"])
+
+    def test_the_connection_check_needs_the_key_and_never_returns_it(self):
+        self.session.transport = service = Service(message("I received it."))
+        self.session.submit("connect", ("vm-fixture", "lab-fixture"))
+        self.settle()
+        with mock.patch.object(claude_api, "sdk_version", return_value="2.16.0"):
+            with self.assertRaisesRegex(ValueError, "API raktą"):
+                self.session.submit("model_check")
+            for bad in ("", "short", None, "has space " + "x" * 20):
+                with self.assertRaisesRegex(ValueError, "Netinkamas"):
+                    self.session.set_model_key(bad)
+            self.session.set_model_key(KEY)
+            with self.assertRaisesRegex(ValueError, "išlaidų ribą"):
+                self.session.submit("model_check")
+            claude_api.save_access(self.panel, MODEL, 5)
+            register_states(self.panel)
+            with self.assertRaisesRegex(ValueError, "Patikrink ryšį"):
+                self.session.submit("rehearsal_api", "plan")
+            self.session.submit("model_check")
+            view = self.settle()
+            self.assertIn("Ryšys patvirtintas", view["history"])
+            self.assertEqual((view["model"]["key_loaded"], view["model"]["calls"], view["model"]["missing"]), (True, 1, None))
+            self.assertNotIn(KEY, json.dumps(view))
+            self.assertEqual(len(service.bodies), 1)
+            # No VM step belongs to it.
+            self.assertEqual(list((self.panel / "research-lab" / "cycles").glob("*")), [])
+        self.session.disconnect()
+        self.assertIsNone(self.session.model_key)
+
+    def test_a_rehearsal_is_planned_for_the_real_model_only_when_chosen(self):
+        claude_api.save_access(self.panel, MODEL, 5)
+        register_states(self.panel)
+        claude_api.neutral_check(self.panel, key=KEY, transport=Service(message("I received it.")))
+        self.session.submit("connect", ("vm-fixture", "lab-fixture"))
+        self.settle()
+        with mock.patch.object(claude_api, "sdk_version", return_value="2.16.0"), \
+                mock.patch.object(research_session.ResearchSession, "run_rehearsal") as planned:
+            with self.assertRaisesRegex(ValueError, "neprieinamas"):
+                self.session.submit("rehearsal_api", "model_control")
+            self.session.submit("rehearsal", "plan")
+            self.settle()
+            self.session.submit("rehearsal_api", "plan")
+            self.settle()
+        self.assertEqual([c.args for c in planned.call_args_list], [("plan", "simulated"), ("plan", "api")])
 
     def test_cancel_stops_the_step_without_a_result(self):
         self.session.submit("connect", ("vm-fixture", "lab-fixture"))
@@ -351,6 +403,22 @@ class BackendTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Neatpažintas"):
             self.bridge.research = SimpleNamespace(busy=False, submit=lambda *a: None, snapshot=lambda: {})
             self.bridge.dispatch("research_action", {"action": "run_anything"})
+
+    def test_model_access_is_saved_and_the_key_is_passed_on_without_an_echo(self):
+        view = self.bridge.dispatch("model_access", {"model": MODEL, "limit_usd": 5})
+        self.assertEqual(view["model"]["access"]["model"], MODEL)
+        with self.assertRaisesRegex(ValueError, "palaikomų"):
+            self.bridge.dispatch("model_access", {"model": "claude-unknown", "limit_usd": 5})
+        with self.assertRaisesRegex(ValueError, "prisijunk"):
+            self.bridge.dispatch("model_key", {"api_key": KEY})
+        self.bridge.research = session = research_session.ResearchSession(self.bridge.workspace.root, {})
+        self.addCleanup(session.disconnect)
+        arguments = {"api_key": KEY}
+        view = self.bridge.dispatch("model_key", arguments)
+        self.assertTrue(view["model"]["key_loaded"])
+        self.assertNotIn(KEY, json.dumps([view, arguments]))
+        with self.assertRaisesRegex(ValueError, "nebelaukia"):
+            self.bridge.dispatch("research_action", {"action": "approve", "sha256": "a" * 64})
 
 
 if __name__ == "__main__":
