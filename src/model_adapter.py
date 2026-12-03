@@ -13,7 +13,11 @@ Adapters answer one turn of one session:
 * `ManualAdapter` - a researcher pastes each response into a file; a missing
   response stops the session as pending, so nothing is invented. Its duration
   is the researcher's wait, fixed when the response is first taken, and is
-  reported apart from model time.
+  reported apart from model time;
+* `claude_api.ClaudeAdapter` - one recorded call to the real model per turn.
+
+A response may carry `error` (no usable answer arrived: a technical outcome)
+or `incomplete` (the answer was cut off); neither is a model failure.
 
 A refusal is recorded as a refusal. Nothing here rephrases or retries a
 refused request.
@@ -29,7 +33,7 @@ import aegis
 
 SETUP_FIELDS = {"schema", "kind", "setup_id", "model_id", "access", "mode", "settings", "settings_sha256",
                 "templates", "fixed_at_utc"}
-MODES = {"simulated", "manual"}
+MODES = {"simulated", "manual", "api"}
 PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
 
 

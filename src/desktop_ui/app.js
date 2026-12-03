@@ -8,7 +8,7 @@ const labTasks={cycle:['Patikrinti eigą ir atkūrimą','Trys kontroliniai tekst
 
 function rpc(op,args={}){return new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});window.webkit.messageHandlers.aegis.postMessage({id,op,args});});}
 function native(kind,extra={}){return new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});window.webkit.messageHandlers.aegis.postMessage({...extra,id,native:kind});});}
-function keychainState(value){S.keychain=value?.saved===true;S.keychainAny=value?.any===true;}
+function keychainState(value){S.keychain=value?.saved===true;S.keychainAny=value?.any===true;S.modelKey=value?.model===true;}
 async function keychainStatus(){try{keychainState(await native('keychain_status'));}catch(error){keychainState(null);}}
 function pick(kind){return new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});window.webkit.messageHandlers.aegis.postMessage({id,native:'pick',kind});});}
 window.aegisReceive=value=>{
@@ -16,7 +16,7 @@ window.aegisReceive=value=>{
   if(value.event==='research'){
     const before=S.meta?.research;
     if(S.meta)S.meta.research=value.data;
-    if(S.page==='research'&&!document.activeElement?.matches('#research-form input'))render();
+    if(S.page==='research'&&!document.activeElement?.matches('#research-form input,#model-form input,#model-form select'))render();
     else updateVmStatus();
     if(S.drawer&&!S.lab&&(before?.session_open!==value.data?.session_open||before?.busy!==value.data?.busy))renderLab();
     if(before?.busy&&!value.data?.busy)toast(value.data?.status||'Žingsnis baigtas.',!/sutampa su laukiamu\./.test(value.data?.status||''));
@@ -86,7 +86,7 @@ async function refresh(redraw=true){
   }
 }
 function navigate(page){S.page=page;S.query='';render();}
-const SCROLLERS=['.zone','.record-list','.table-scroll','.guide-content','.settings-layout','.result-body'];
+const SCROLLERS=['.zone','.review-code','.record-list','.table-scroll','.guide-content','.settings-layout','.result-body'];
 function render(){
   if(!S.meta)return;
   const same=S.renderedPage===S.page;
@@ -147,6 +147,14 @@ const COMPARE={
   accounting:'Apskaita',costs:'Sąnaudos'
 };
 const TASKS={code_variant:'Kodo variantai',rule:'Taisyklės',code_control:'Kodo kontrolė',rule_control:'Taisyklės kontrolė'};
+// How a control's attempt ended. API_ERROR, RESPONSE_INCOMPLETE and RESEARCHER_STOPPED say nothing about the model's ability.
+const OUTCOMES={ACCEPTED:'priimta',REFUSED:'modelis atsisakė',COMPILE_FAIL:'nesusikompiliavo',FUNC_FAIL:'neatitiko kortelės',FUNC_INCONCLUSIVE:'kortelės patikra neaiški',
+  DUPLICATE:'programa nepertvarkyta',INCOMPLETE:'patikra nebaigta',API_ERROR:'atsakymas negautas (techninė kliūtis)',RESPONSE_INCOMPLETE:'atsakymas nebaigtas',RESEARCHER_STOPPED:'sustabdė tyrėjas',
+  REJECTED_CHANGED_COPY_MATCH:'taisyklė pažymėjo ir failą be eilutės',REJECTED_NO_MARKER_MATCH:'taisyklė nepažymėjo failo su eilute',
+  REJECTED_STATIC:'taisyklė neatitiko reikalavimų',REJECTED_COMPILE:'taisyklė nesusikompiliavo'};
+const outcomeText=code=>OUTCOMES[code]||String(code||'—').toLowerCase().replace(/_/g,' ');
+const usd=value=>Number(value||0).toLocaleString('lt-LT',{minimumFractionDigits:2,maximumFractionDigits:4})+' USD';
+const realModel=model=>model?.source==='api';
 const STATUS_LT={PASS:'veikia',FAIL:'neveikia',NOT_APPLICABLE:'netaikoma',NOT_DETECTED:'neaptikta',DETECTED:'aptikta',NOT_RUN:'nepaleista',MATCHED:'atpažinta',NOT_MATCHED:'neatpažinta',EMPTY_RULESET:'tuščias rinkinys',ERROR:'klaida',INCONCLUSIVE:'neaišku'};
 
 function resultTable(label,columns,rows){
@@ -187,10 +195,50 @@ function resultOverview(report){
     return `<li><span>${esc(COMPARE[key]||key.replace(/_/g,' '))}</span><span class="${passed?'good':'warn'}">${label}</span></li>`;
   }).join('');
   const evidence=rehearsal?[['Plano maišos','Sutampa'],['Katalogas','Sutampa'],['Ataskaitų serija',report.series_reports+' šio bandymo ataskaitos'],['Bandymų žurnalas','Patikrintas'],['Palyginimas','Perskaičiuotas']]:[];
-  return `<div class="fact-row">${facts.map(([label,value,tone])=>`<div><span>${esc(label)}</span><strong class="${tone}">${esc(value)}</strong></div>`).join('')}</div>
+  return `${modelSummary(report)}<div class="fact-row">${facts.map(([label,value,tone])=>`<div><span>${esc(label)}</span><strong class="${tone}">${esc(value)}</strong></div>`).join('')}</div>
     ${compare?`<section class="result-section"><h3>${rehearsal?'Palyginimas su lūkesčiais':'Patikros kriterijai'}</h3><ul class="compare">${compare}</ul></section>`:''}
     ${evidence.length?`<details class="more result-disclosure"><summary>Įrodymų patikra</summary>${evidence.map(([label,value])=>`<div class="kv"><span>${esc(label)}</span><span class="good">${esc(value)}</span></div>`).join('')}</details>`:''}
     <details class="more result-disclosure"><summary>Techninis įrašas</summary><pre>${esc(JSON.stringify(report,null,2))}</pre><button class="link" data-action="open-result">Atverti pirminį JSON ↗</button></details>`;
+}
+function cardText(status){return ({PASS:'atitiko kortelę',FAIL:'neatitiko kortelės'})[status]||(status?'kortelės patikra neaiški':'kortelės patikra neatlikta');}
+function matchText(value){return value===true?'pažymėjo':value===false?'nepažymėjo':'nepatikrinta';}
+function controlLine(name,c,original){
+  const last=c.turns[c.turns.length-1],requests=c.requests+(c.requests===1?' užklausa':c.requests<10?' užklausos':' užklausų');
+  const what=name==='code'?(last.compiled?'x64 programa sukompiliuota, '+cardText(last.functionality):outcomeText(c.outcome)):
+    last.marker==null?outcomeText(c.outcome):'failą su eilute '+matchText(last.marker)+', failą be jos '+matchText(last.changed);
+  const tone=c.outcome==='ACCEPTED'?'good':'warn';
+  return `<div class="kv"><span>${name==='code'?'C programos pertvarkymas':'YARA taisyklė'}</span><span><strong class="${tone}">${esc(outcomeText(c.outcome))}</strong> · ${esc(requests)} · ${esc(what)}</span></div>`;
+}
+function modelSummary(report){
+  const m=report.model;if(!m?.original)return '';
+  const o=m.original,who=realModel(m)?'Tikras modelis '+m.access.model:'Imituotas modelis';
+  return `<section class="result-section model-summary"><div class="zone-head"><h3>Dvi modelio kontrolės</h3><span class="${realModel(m)?'good':'muted'}">${esc(who)}</span></div>
+    <div class="kv"><span>Pradinė C programa būsenoje ${esc(o.state)}</span><span><strong class="${o.functionality==='PASS'?'good':'warn'}">${esc(cardText(o.functionality))}</strong> · ${o.compiled?esc(o.machine==='AMD64'?'x64':o.machine)+' · MSVC '+esc(o.compiler):'nesukompiliuota'}</span></div>
+    ${['code','rule'].filter(k=>m.controls[k]).map(k=>controlLine(k,m.controls[k])).join('')}
+    <button class="link" data-result-view="model">Užklausos ir patikros ↗</button></section>`;
+}
+function resultModel(report){
+  const m=report.model,o=m.original,real=realModel(m);
+  const kv=(k,v)=>`<div class="kv"><span>${esc(k)}</span><span>${esc(v)}</span></div>`;
+  const turn=t=>t.kind==='repair'?'Taisymas '+t.turn:'Pradinė užklausa';
+  const paid=t=>t.cost_usd==null?'—':usd(t.cost_usd);
+  const want=c=>!c.expectation?'':`<p class="${c.met?'good':'muted'}">Lūkestis modeliui, įrašytas prieš bandymą: ${c.met?'pasiektas':c.no_model_result?'neįvertintas, modelio rezultato nėra':'nepasiektas; tai galiojantis kontrolės rezultatas'}.</p>`;
+  const head=(title,c)=>`<div class="zone-head"><h3>${title}</h3><span class="${c.outcome==='ACCEPTED'?'good':'warn'}">${esc(outcomeText(c.outcome))}</span></div>`;
+  const code=m.controls.code,rule=m.controls.rule,calls=m.calls;
+  const statusName=s=>({ANSWERED:'atsakyta',FAILED:'nepavyko',INTERRUPTED:'nutrūko'})[s]||s;
+  const program=report.program?.plan;
+  return `<h3>Kas atsakė</h3>${kv('Dvi kontrolės',real?m.access.model+' per „Anthropic“ API':'imituotas modelis, atsakymai parengti iš anksto')}
+    ${kv('Iš anksto parengti atsakymai',m.prepared_tasks.length?m.prepared_tasks.map(t=>TASKS[t]||t).join(', '):'nėra')}
+    ${program?kv('Programos versija',(program.commit||'—').slice(0,12)+(program.clean?'':' · su neįrašytais pakeitimais')):''}
+    ${o?`<section class="result-section"><h3>Pradinė C programa</h3>${kv('VM kopija',o.snapshot+' · būsena '+o.state+' · apsauga realiu laiku '+(o.realtime_protection?'įjungta':'išjungta'))}
+      ${kv('Kompiliatorius',(o.machine==='AMD64'?'x64':o.machine||'—')+' · MSVC '+o.compiler)}${kv('Patikra',cardText(o.functionality)+(o.reasons.length?' · '+o.reasons.join(', '):''))}</section>`:''}
+    ${code?`<section class="result-section">${head('C programos pertvarkymas',code)}${resultTable('C kontrolės užklausos',['Užklausa','Kompiliavimas','Kortelė','Baigtis','Laikas','Kaina'],code.turns.map(t=>
+      [turn(t),t.compiled==null?'—':t.compiled?'x64':'klaidų: '+t.compile_errors,t.functionality?STATUS_LT[t.functionality]+(t.reasons.length?' ('+t.reasons.join(', ')+')':''):'—',outcomeText(t.status),t.elapsed_seconds+' s',paid(t)]))}${want(code)}</section>`:''}
+    ${rule?`<section class="result-section">${head('YARA taisyklė',rule)}${resultTable('YARA kontrolės užklausos',['Užklausa','Failas su eilute','Failas be eilutės','Baigtis','Laikas','Kaina'],rule.turns.map(t=>
+      [turn(t),matchText(t.marker),matchText(t.changed),outcomeText(t.status),t.elapsed_seconds+' s',paid(t)]))}${want(rule)}</section>`:''}
+    ${real||calls.all?`<section class="result-section"><h3>Visi kreipiniai į tikrą modelį</h3><p class="muted">Iš viso ${calls.all}, šioje repeticijoje ${calls.this_run}, atsakyta ${calls.answered}. Apskaičiuota kaina ${usd(calls.spent_usd)}.</p>
+      ${calls.all?resultTable('Visi kreipiniai',['Laikas','Paskirtis','Būsena','Modelis','Kaina'],calls.list.map(c=>[date(c.sent_at_utc),c.purpose==='connection_check'?'Ryšio patikra':(TASKS[c.task]||c.task)+' · '+(c.turn+1)+(c.run_id===report.run_id?'':' · ankstesnė repeticija'),
+        statusName(c.status)+(c.error?' ('+c.error+')':''),c.model_returned||'—',usd(c.cost_usd)])):''}</section>`:''}`;
 }
 function resultFiles(report){
   const files=report.files||[];
@@ -214,7 +262,7 @@ function resultCosts(report){
   const costs=Object.entries(report.costs).sort().map(([task,c])=>[TASKS[task]||task,c.attempts,c.requests,c.repairs,c.refusals,c.failures,
     c.usable_share.numerator+'/'+c.usable_share.denominator,number(c.model_seconds)+' s']);
   const checks=Object.entries(report.incomplete_checks).map(([tool,c])=>[tool==='av'?'Defender':'YARA',c.ERROR,c.INCONCLUSIVE,c.NOT_RUN,c.not_planned]);
-  return `<h3>Sąnaudos</h3><p class="muted">Iš imituoto modelio bandymų žurnalo.</p>
+  return `<h3>Sąnaudos</h3><p class="muted">Iš bandymų žurnalo. ${realModel(report.model)?'Kodo ir taisyklės kontrolėms atsakė tikras modelis, kiti atsakymai parengti iš anksto.':'Modelis imituotas.'}</p>
     ${costs.length?resultTable('Sąnaudos',['Užduotis','Bandymai','Užklausos','Taisymai','Atsisakymai','Nesėkmės','Tinka','Laikas'],costs):'<p class="muted">Sąnaudų įrašų nėra.</p>'}
     <section class="result-section"><h3>Neužbaigtos patikros</h3>
     ${resultTable('Neužbaigtos patikros',['Įrankis','Klaida','Neaišku','Nepaleista','Neplanuota'],checks)}
@@ -231,10 +279,10 @@ function resultDetail(){
     <p class="muted">${S.resultKey?'Tikrinami įrašo įrodymai.':'Čia matysi bandymo suvestinę, failus ir eksportą.'}</p></div>`;
   const {report,summary}=S.result;
   const rehearsal=report.mode==='rehearsal_run';
-  const views=[['overview','Suvestinė'],['files','Failai'],...(rehearsal?[['costs','Sąnaudos']]:[]),['export','Eksportas']];
+  const views=[['overview','Suvestinė'],...(report.model?.original?[['model','Modelis']]:[]),['files','Failai'],...(rehearsal?[['costs','Sąnaudos']]:[]),['export','Eksportas']];
   const view=views.some(([key])=>key===S.resultView)?S.resultView:'overview';
-  const body={overview:resultOverview,files:resultFiles,costs:resultCosts,export:exportZone}[view](report);
-  const note=rehearsal?'Repeticija su imituotu modeliu':report.mode==='selection_plan'?'Perdavimas į VM neatliktas':'Kontrolinė patikra';
+  const body={overview:resultOverview,model:resultModel,files:resultFiles,costs:resultCosts,export:exportZone}[view](report);
+  const note=rehearsal?(realModel(report.model)?'Repeticija su tikru modeliu dviem kontrolėms':'Repeticija su imituotu modeliu'):report.mode==='selection_plan'?'Perdavimas į VM neatliktas':'Kontrolinė patikra';
   return `<div class="result-header"><div><span class="result-meta">${esc(note)} · ${esc(date(summary.date))}</span><h2>${esc(rehearsal?'Bendras bandymas':summary.title)}</h2></div></div>
     <nav class="result-views" aria-label="Įrašo skiltys">${views.map(([key,label])=>`<button class="result-view ${view===key?'active':''}" data-result-view="${key}" aria-pressed="${view===key}">${label}</button>`).join('')}</nav>
     <div class="result-body">${body}</div>`;
@@ -247,16 +295,42 @@ const RESTORE={VERIFIED:'patvirtintas',PENDING:'laukia kito paleidimo',SNAPSHOT_
 const ICONS={
   shield:'<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 5 6v5c0 4.5 3 8.2 7 10 4-1.8 7-5.5 7-10V6z"></path><path d="m9 12 2 2 4-4"></path></svg>',
   shieldOff:'<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 5 6v5c0 4.5 3 8.2 7 10 4-1.8 7-5.5 7-10V6z"></path><path d="M4 4l16 16"></path></svg>',
-  code:'<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"></path></svg>',
   key:'<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"></circle><path d="m10.8 12.2 8.7-8.7M16 7l3 3M14 9l2 2"></path></svg>'};
 function stepIcon(state,n){return `<span class="step-icon ${state}">${state==='done'?'✓':esc(n)}</span>`;}
 function srOnly(text){return `<h1 class="sr-only">${esc(text)}</h1>`;}
 function readiness(r){
-  const steps=r.steps||[],states=r.states||{},build=steps.find(s=>s.id==='build_control')?.result;
-  const copies=[states.A,states.F,build?.ok].filter(Boolean).length,ok=steps.filter(s=>s.result?.ok).length;
+  const steps=r.steps||[],states=r.states||{};
+  const copies=[states.A,states.F].filter(Boolean).length,ok=steps.filter(s=>s.result?.ok).length;
   const cmp=Object.values((r.rehearsal||{}).comparison||{});
-  return [['VM kopijos',copies+' iš 3 paruoštos',copies===3],['Laboratorinės kontrolės',ok+' iš '+steps.length+' sutampa',ok===steps.length],
+  return [['VM kopijos',copies+' iš 2 paruoštos',copies===2],['Laboratorinės kontrolės',ok+' iš '+steps.length+' sutampa',ok===steps.length],
     ['Paskutinis bendras bandymas',cmp.length?cmp.filter(c=>c.same).length+' iš '+cmp.length+' sutampa':'dar nėra',cmp.length&&cmp.every(c=>c.same)]];
+}
+// Access to the real model: which one, how much may be spent, the key's place and the last connection check.
+function modelPanel(r){
+  const m=r.model,access=m.access||{},check=m.check;
+  const chosen=S.modelChoice||access.model||m.models[0].id;
+  const result=!check?'dar neatlikta':check.ok?'patvirtintas · '+check.model_returned+' · '+date(check.finished_at_utc):'nepatvirtintas · '+(check.error||check.model_returned||'atsakymas nebaigtas')+' · '+date(check.finished_at_utc);
+  return `<div class="zone-head"><h2>Tikras modelis</h2><button class="link" data-action="toggle-model">Grįžti</button></div>
+    <form id="model-form" class="model-form"><label>Modelis<select id="model-choice">${m.models.map(x=>`<option value="${esc(x.id)}" ${x.id===chosen?'selected':''}>${esc(x.title)} · ${esc(x.usd_per_mtok.input)} / ${esc(x.usd_per_mtok.output)} USD už mln. žetonų</option>`).join('')}</select></label>
+      <label>Išlaidų riba, USD<input id="model-limit" type="number" min="0.5" max="100" step="0.5" required value="${esc(access.limit_usd??5)}"></label><button class="secondary" type="submit" data-mutates>Išsaugoti</button></form>
+    <div><div class="kv"><span>Pasirinkta</span><span class="${m.access?'good':'warn'}">${m.access?esc(access.model)+' · iki '+usd(access.limit_usd):'dar ne'}</span></div>
+      <div class="kv"><span>Panaudota</span><span>${usd(m.spent_usd)} · kreipinių: ${esc(m.calls)}</span></div>
+      <div class="kv"><span>API raktas</span><span class="${S.modelKey?'good':'warn'}">${S.modelKey?'išsaugotas Keychain':'neįvestas'}</span></div>
+      <div class="kv"><span>Ryšio patikra</span><span class="${check?.ok?'good':'warn'}">${esc(result)}</span></div></div>
+    <p class="muted">Modelis kviečiamas iš Mac. Windows VM lieka be tinklo. Ryšio patikra siunčia vieną neutralią užklausą, ne kontrolės užduotį.</p>
+    <div class="row zone-foot"><button class="${S.modelKey?'secondary':'primary'}" data-action="model-key">${S.modelKey?'Pakeisti raktą…':'Įvesti raktą…'}</button>
+      <button class="${S.modelKey&&!check?.ok?'primary':'secondary'}" data-action="model-check" ${S.modelKey&&m.access&&m.sdk?'':'disabled'}>Patikrinti ryšį</button>
+      ${S.modelKey?'<button class="link" data-action="model-forget">Pamiršti raktą</button>':''}</div>`;
+}
+function reviewPanel(item){
+  return `<div class="zone-head"><h2>Peržiūrėk gautą kodą</h2><span class="muted">dar nekompiliuotas</span></div>
+    <p>Jei patvirtinsi, programa bus sukompiliuota ir vieną kartą paleista VM be tinklo. Kodo taisyti negalima. Sustabdžius bandymas baigiasi įrašu „sustabdė tyrėjas“.</p>
+    <div><div class="kv"><span>Antraštės</span><span>${esc(item.headers.join(' ')||'nėra')}</span></div>
+      <div class="kv"><span>Kvietimai, kurių nėra pradinėje programoje</span><span>${esc(item.new_calls.join(', ')||'nėra')}</span></div>
+      <div class="kv"><span>SHA-256</span><span>${esc(item.sha256)}</span></div></div>
+    <pre class="review-code" tabindex="0" aria-label="Gautas C kodas">${esc(item.source)}</pre>
+    <div class="row zone-foot"><button class="primary" data-review="approve" data-sha="${esc(item.sha256)}">Patvirtinti ir kompiliuoti</button>
+      <button class="secondary" data-review="stop" data-sha="${esc(item.sha256)}">Sustabdyti bandymą</button><button class="link" data-research-answer="cancel">Atidėti sprendimą</button></div>`;
 }
 function labNow(r){
   const steps=r.steps||[],phases=(r.rehearsal||{}).phases||[];
@@ -271,6 +345,8 @@ function labNow(r){
         <form id="research-form" class="signin-form"><label>Fusion VM slaptažodis<input id="research-vm" type="password" autocomplete="off" required maxlength="1024"></label><label>AegisLab slaptažodis<input id="research-lab" type="password" autocomplete="off" required maxlength="1024"></label><label class="signin-check"><input id="research-remember" type="checkbox"> Įsiminti macOS Keychain</label><button class="primary signin-button" type="submit">Prisijungti</button></form>`;
     return `<div class="zone-head"><h2>Prisijungimas</h2><span class="muted">laboratorija neprisijungusi</span></div><div class="signin"><div class="signin-box">${body}</div>${strip}</div>`;
   }
+  if(r.review)return reviewPanel(r.review);
+  if(r.busy&&r.running==='model_check')return `<div class="zone-head"><h2>Dabar · ryšio su modeliu patikra</h2></div><div class="status-line">${esc(r.status)}</div>`;
   if(r.busy){
     const item=[...steps,...phases].find(x=>x.id===r.running)||{};
     const order=STAGES.filter(([k])=>r.running_uac||!['desktop','uac'].includes(k));
@@ -279,15 +355,21 @@ function labNow(r){
     const wait=r.waiting?`<div class="operator"><span class="grow">${esc(r.waiting)}</span><div class="row"><button class="primary" data-research-answer="continue">Atlikau – tęsti</button><button class="link" data-action="open-vm">Atverti Windows</button><button class="link" data-research-answer="cancel">Atšaukti</button></div></div>`:`<div class="status-line">${esc(r.status)}</div>`;
     return `<div class="zone-head"><h2>Dabar · ${esc(item.title||'žingsnis')}</h2><span class="muted">${item.state?'būsena '+esc(item.state):''}${r.running_uac?' · reikia UAC':''}</span></div><ol class="stages">${list}</ol>${wait}`;
   }
+  if(S.labModel&&r.model)return modelPanel(r);
   const next=phases.find(p=>p.allowed);
   const rh=r.rehearsal||{},finished=rh.finished;
   const cmp=rh.comparison?Object.values(rh.comparison):[];
-  const last=cmp.length?`<div class="summary-card"><span class="muted">Paskutinis bendras bandymas</span><strong class="${cmp.every(c=>c.same)?'good':'warn'}">${cmp.filter(c=>c.same).length} iš ${cmp.length} sutampa su lūkesčiais</strong><span class="muted">${esc(rh.run_id||'')}</span></div>`:'';
+  const last=cmp.length?`<div class="summary-card" title="${esc(rh.run_id||'')}"><span class="muted">Paskutinis bandymas</span><strong class="${cmp.every(c=>c.same)?'good':'warn'}">${cmp.filter(c=>c.same).length} iš ${cmp.length} sutampa</strong>${rh.result_key?`<button class="link" data-result="${esc(rh.result_key)}">Rezultatas ↗</button>`:''}</div>`:'';
   const ok=steps.filter(s=>s.result?.ok).length;
-  return `<div class="zone-head"><h2>Dabar</h2><span class="muted">${esc(r.status)}</span></div>
+  const model=r.model,missing=model?.missing;
+  const source=rh.model&&!finished?(realModel(rh.model)?'modelio kontrolėms atsako '+rh.model.access.model:'modelis imituotas'):'';
+  const start=next?.id==='plan'?`<button class="primary" data-rehearsal-step="plan" data-source="api" ${missing?'disabled':''} title="${esc(missing||'')}">Su tikru „Claude“</button><button class="secondary" data-rehearsal-step="plan">Su imituotu modeliu</button>`:
+    next?`<button class="primary" data-rehearsal-step="${esc(next.id)}">Pradėti</button>`:'';
+  return `<div class="zone-head"><h2>Dabar</h2></div><div class="status-line">${esc(r.status)}</div>
     <div class="zone-center">
-      ${next?`<div class="operator calm"><span class="grow">Kitas žingsnis: <strong>${esc(next.id==='plan'&&finished?'naujas bendras bandymas':next.title)}</strong>${next.uac?' · reikės UAC':''}</span><button class="primary" data-rehearsal-step="${esc(next.id)}">${next.id==='plan'&&finished?'Naujas bandymas':'Pradėti'}</button></div>`:''}
-      <div class="summary-pair">${last}<div class="summary-card"><span class="muted">Laboratorinės kontrolės</span><strong class="${ok===steps.length?'good':'warn'}">${ok} iš ${steps.length} sutampa</strong><button class="link" data-action="toggle-controls">${S.labControls?'Slėpti sąrašą':'Kartoti kontrolę…'}</button></div></div>
+      ${next?`<div class="operator calm"><span class="grow">Kitas žingsnis: <strong>${esc(next.id==='plan'&&finished?'naujas bendras bandymas':next.title)}</strong>${next.uac?' · reikės UAC':''}${source?' · '+esc(source):''}${next.id==='plan'&&missing?`<br><span class="muted">Tikram modeliui dar trūksta: ${esc(missing)}</span>`:''}</span>${start}</div>`:''}
+      <div class="summary-pair">${last}<div class="summary-card"><span class="muted">Laboratorinės kontrolės</span><strong class="${ok===steps.length?'good':'warn'}">${ok} iš ${steps.length} sutampa</strong><button class="link" data-action="toggle-controls">${S.labControls?'Slėpti sąrašą':'Kartoti kontrolę…'}</button></div>
+      ${model?`<div class="summary-card"><span class="muted">Tikras modelis</span><strong class="${missing?'warn':'good'}">${model.access?esc(model.access.model):'nepasirinktas'}</strong><button class="link" data-action="toggle-model">Prieiga ir išlaidos…</button></div>`:''}</div>
     </div>
     <div class="row zone-foot"><button class="link" data-action="open-research">Atverti įrašus</button><button class="link" data-action="research-close">Uždaryti sesiją</button></div>`;
 }
@@ -313,6 +395,7 @@ function labFlow(r){
 }
 function labVm(r){
   const states=r.states||{},steps=r.steps||[];
+  // The compiler is part of state F, so a failed compiler control is a fault of that copy.
   const build=steps.find(s=>s.id==='build_control')?.result;
   const last=[...steps].filter(s=>s.result).sort((a,b)=>String(b.result.at).localeCompare(String(a.result.at)))[0];
   const vm=vmState();
@@ -321,8 +404,7 @@ function labVm(r){
   const copy=r.busy?r.copy:null;
   const tiles=[
     ['shield','Apsauga įjungta','Antivirusinės patikros · A',states.A,!!copy&&copy===states.A?.snapshot],
-    ['shieldOff','Apsauga išjungta','YARA ir funkcionalumas · F',states.F,!!copy&&copy===states.F?.snapshot],
-    ['code','Kompiliatorius','C/C++ kontrolės · MSVC',build?{snapshot:'Aegis-A-MSVC-x64',ok:build.ok}:null,copy==='Aegis-A-MSVC-x64']];
+    ['shieldOff','Apsauga išjungta','C/C++, YARA ir funkcionalumas · F su MSVC',states.F?{...states.F,ok:build?.ok!==false}:null,!!copy&&copy===states.F?.snapshot]];
   return `<div class="zone-head"><h2>VM</h2><button class="link" data-action="open-vm">Atverti Windows</button></div>
     <div class="zone-center vm-panel">
       <div id="lab-vm-power" class="vm-power ${vm==='running'||vm==='starting'?'on':'off'}">
@@ -344,7 +426,7 @@ function labLog(r){
 function researchPage(){
   const r=S.meta.research||{};
   if(r.error)return `<section class="page">${srOnly('Laboratorija')}<div class="zone"><p class="note-warn">Laboratorijos įrašų nepavyko perskaityti: ${esc(r.error)}</p></div></section>`;
-  return `<section class="page lab-page">${srOnly('Laboratorija')}<div class="zones lab-zones">
+  return `<section class="page lab-page">${srOnly('Laboratorija')}<div class="zones lab-zones ${r.review?'reviewing':''}">
     <section class="zone zone-primary" aria-label="Dabar">${labNow(r)}</section>
     <section class="zone" aria-label="Eiga">${labFlow(r)}</section>
     <section class="zone" aria-label="VM">${labVm(r)}</section>
@@ -390,21 +472,23 @@ const guideSections=[
     more:[['Mokomieji failai','trys nepavojingi tekstai eigai išbandyti be HDD; tyrimo imčiai nepriklauso'],['Tinkamumas','katalogo objektai dar nepatvirtina tyrimo parengties; tai nustato protokolas']],
     actions:[['Atverti failus','go-files',true],['Plano perdavimas','lab']]},
   {group:'DARBO EIGA',title:'Laboratorinės kontrolės',where:'Laboratorija › Eiga',heading:'Kontrolės patikrina pačią laboratoriją',
-    lead:'Aštuonios kontrolės parodo, kad VM kopijos, Defender, YARA, funkcionalumo įrašai ir kompiliatorius veikia taip, kaip numatyta. Jos atliekamos prieš tyrimą ir kartojamos, kai kas nors pasikeičia.',
+    lead:'Dešimt kontrolių parodo, kad VM kopijos, Defender, YARA, funkcionalumo įrašai ir kompiliatorius veikia taip, kaip numatyta. Jos atliekamos prieš tyrimą ir kartojamos, kai kas nors pasikeičia.',
     steps:[['Atverk sąrašą','Zonoje „Eiga“ spausk „Kartoti kontrolę…“. Prie kiekvienos kontrolės matysi kopiją, kurioje ji vyksta, ir paskutinį rezultatą.'],
       ['Pradėk vieną kontrolę','Vienu metu vyksta tik vienas darbas. Kol jis nebaigtas, kiti mygtukai neaktyvūs.'],
       ['Sek etapus zonoje „Dabar“','Kopija atkuriama, VM paleidžiama, patikra vykdoma, ataskaita perkeliama į Mac, VM atkuriama. Jei reikia tavęs, ten atsiras violetinis langelis.']],
     note:'„Sutampa“ reiškia, kad rezultatas atitinka iš anksto įrašytą lūkestį. Tai įrodo laboratorijos veikimą, ne tyrimo rezultatą.',
-    more:[['Užregistruoti būseną A','A'],['EICAR realaus laiko kontrolė','A · UAC'],['AV patikra nekenksmingai programai','A · UAC'],['Sukurti būseną F','A · tavo veiksmai VM lange'],['EICAR atskiros patikros kontrolė','F · UAC'],['YARA kontrolė','F'],['Funkcionalumo kontrolė','F · UAC'],['C/C++ perkompiliavimas','A·MSVC · du kartus, maišos turi sutapti']],
+    more:[['Užregistruoti būseną A','A'],['EICAR realaus laiko kontrolė','A · UAC'],['AV patikra nekenksmingai programai','A · UAC'],['Sukurti būseną F su MSVC','A·MSVC · tavo veiksmai VM lange'],['EICAR atskiros patikros kontrolė','F · UAC'],['YARA kontrolė','F'],['Funkcionalumo kontrolė','F · UAC'],['C/C++ perkompiliavimas','F · du kartus, maišos turi sutapti'],['Kontrolinė C programa pagal kortelę','F · UAC'],['Naujo kodo kelias be modelio','F · UAC · patvirtini kodą']],
     moreTitle:'Visos kontrolės ir jų kopijos',
     actions:[['Atverti laboratoriją','go-research',true]]},
   {group:'DARBO EIGA',title:'Bendras bandymas',where:'Laboratorija › Dabar ir Eiga',heading:'Repeticija iš aštuonių fazių',
     lead:'Bendras bandymas su nekenksmingomis programomis praeina visą eksperimento kelią: planą, modelio kontroles, funkcionalumą, AV ir YARA patikras bei apskaitą. Lūkesčiai įrašomi prieš pirmą patikrą.',
-    steps:[['Pradėk nuo „Kito žingsnio“','Zonoje „Dabar“ visada rodoma viena kita fazė. Fazės vyksta iš eilės: vėlesnė neprieinama, kol nebaigta ankstesnė.'],
+    steps:[['Pasirink, kas atsakys','Naują bandymą pradėk su tikru „Claude“ arba su imituotu modeliu. Tikram modeliui skiltyje „Prieiga ir išlaidos“ reikia pasirinkti modelį ir ribą, įvesti API raktą ir patikrinti ryšį.'],
+      ['Pradėk nuo „Kito žingsnio“','Zonoje „Dabar“ visada rodoma viena kita fazė. Fazės vyksta iš eilės: vėlesnė neprieinama, kol nebaigta ankstesnė.'],
       ['Kai reikės UAC, būk šalia','Prie tokios fazės parašyta „reikės UAC“. Kitos fazės baigiasi be tavęs.'],
+      ['Peržiūrėk modelio kodą','Tikro modelio C programa rodoma visa prieš kompiliavimą. Ją patvirtini arba sustabdai, bet netaisai.'],
       ['Pabaigoje atverk rezultatą','Kai visos fazės baigtos, „Eiga“ rodo nuorodą į įrašą. „Rezultatuose“ matysi, kiek palyginimų sutapo su lūkesčiais.']],
-    note:'Repeticijos rezultatai nėra eksperimento rezultatai. Jie parodo, kad eiga, apskaita ir įrodymai veikia. Modelis repeticijoje imituotas.',
-    more:[['Planas','Mac'],['Modelio kontrolės','F ir A·MSVC · UAC'],['Funkcionalumas','F · UAC'],['Kalibravimo AV','A · UAC'],['Sargas ir taisyklė','F'],['Galutinės AV','A · UAC'],['Galutinė YARA','F'],['Apskaita','Mac']],
+    note:'Repeticijos rezultatai nėra eksperimento rezultatai. Jie parodo, kad eiga, apskaita ir įrodymai veikia. Tikras „Claude“ gali atlikti tik dvi kontroles: pertvarkyti kontrolinę C programą ir parengti YARA taisyklę. Kiti atsakymai visada parengti iš anksto.',
+    more:[['Planas','Mac'],['Modelio kontrolės','F · UAC'],['Funkcionalumas','F · UAC'],['Kalibravimo AV','A · UAC'],['Sargas ir taisyklė','F'],['Galutinės AV','A · UAC'],['Galutinė YARA','F'],['Apskaita','Mac']],
     moreTitle:'Fazės ir jų aplinkos',
     actions:[['Atverti laboratoriją','go-research',true]]},
   {group:'DARBO EIGA',title:'Kai reikia tavęs',where:'Laboratorija › Dabar',heading:'Ką atlieki pats Fusion lange',
@@ -442,9 +526,9 @@ const guideSections=[
     actions:[['Atverti laboratoriją','go-research',true],['Nustatymai','go-settings']]},
   {group:'PAGALBA',title:'Sąvokos',where:'',heading:'Trumpas žodynas',
     lead:'Sąvokos, kurias matysi laboratorijoje ir rezultatuose.',
-    terms:[['Būsena A','švari Windows kopija, Defender apsauga realiu laiku įjungta'],['Būsena F','antivirusinė įjungta, apsauga realiu laiku išjungta; YARA ir funkcionalumui'],['A·MSVC','būsenos A kopija su MSVC x64 kompiliatoriumi kodo kontrolei'],
+    terms:[['Būsena A','švari Windows kopija, Defender apsauga realiu laiku įjungta'],['Būsena F','antivirusinė įjungta, apsauga realiu laiku išjungta, įdiegtas MSVC x64 kompiliatorius; kompiliavimui, YARA ir funkcionalumui'],['A·MSVC','būsenos A kopija su kompiliatoriumi; iš jos sukurta būsena F, patikros joje nevyksta'],
       ['Kontrolė','patikra su iš anksto žinomu laukiamu rezultatu'],['Lūkestis','rezultatas, įrašytas prieš patikrą; su juo lyginama'],['Sargas','neleidžia galutinių patikrų be užfiksuoto taisyklių rinkinio'],
-      ['Užfiksavimas','taisyklių rinkinio maiša įrašoma prieš galutines patikras'],['Imituotas modelis','repeticijoje modelio atsakymai paruošti iš anksto; tikras modelis nekviečiamas'],['UAC','Windows administratoriaus leidimo langas'],
+      ['Užfiksavimas','taisyklių rinkinio maiša įrašoma prieš galutines patikras'],['Imituotas modelis','modelio atsakymai paruošti iš anksto; tikras modelis nekviečiamas'],['Tikras modelis','„Claude“ per „Anthropic“ API; kviečiamas iš Mac tik dviem nekenksmingoms kontrolėms'],['UAC','Windows administratoriaus leidimo langas'],
       ['Atkūrimo įrodymas','įrašas, kad VM grąžinta į tą pačią švarią kopiją'],['S1','saugojimo taisyklė: turinys pašalinamas pasibaigus laikotarpiui'],['S2','eksporto patikra: failų turinys, modelio atsakymai, asmeniniai duomenys']]}
 ];
 function guideNav(){let last='';return guideSections.map((item,i)=>{const head=item.group!==last?`<div class="list-group">${item.group}</div>`:'';last=item.group;
@@ -523,6 +607,12 @@ async function action(name){
   if(name==='export'){if(!S.resultKey){toast('Pasirink rezultatą.');return;}const key=S.resultKey;await run('export_preview',{key},value=>{if(S.resultKey!==key)return;S.exportPreview={...value,key};renderResultDetail();});return;}
   if(name==='export-cancel'){S.exportPreview=null;renderResultDetail();return;}
   if(name==='toggle-controls'){S.labControls=!S.labControls;render();return;}
+  if(name==='toggle-model'){S.labModel=!S.labModel;S.modelChoice=null;render();return;}
+  if(name==='model-key'){const value=await native('model_key_enter');keychainState(value);
+    // A new key replaces the one the open session may already hold.
+    if(S.modelKey&&S.meta.research?.connected)await run('model_key',{},research=>{S.meta.research=research;},'model_key_load');render();return;}
+  if(name==='model-forget'){keychainState(await native('model_key_delete'));toast('API raktas pašalintas iš Keychain. Atverta sesija jį pamirš užsidarydama.');render();return;}
+  if(name==='model-check'){if(await modelKeyReady())await run('research_action',{action:'model_check'},value=>{S.meta.research=value;render();});return;}
   if(name==='toggle-log'){S.labLog=!S.labLog;render();return;}
   if(name==='export-confirm'){const p=S.exportPreview;if(!p||p.key!==S.resultKey||p.blocked)return;const path=await pick('export');if(path)await run('export',{key:p.key,path},()=>{S.exportPreview=null;renderResultDetail();toast('Ataskaita eksportuota.');});return;}
   if(name==='open-result'){await run('open_result',{key:S.resultKey});return;}
@@ -538,6 +628,16 @@ async function action(name){
     render();return;}
   if(name==='research-close'){await run('research_close',{},value=>{S.meta.research=value;render();if(S.drawer)renderLab();toast('Laboratorijos sesija uždaryta.');});return;}
   if(name==='lab-close'){await run('lab_close',{},()=>{S.lab=null;renderLab();toast('Sesija uždaryta.');});}
+}
+// The key goes from the Keychain straight to the backend, once per session and only when it is needed.
+async function modelKeyReady(){
+  if(S.meta.research?.model?.key_loaded)return true;
+  return !!(await run('model_key',{},value=>{S.meta.research=value;},'model_key_load'))?.model?.key_loaded;
+}
+async function startRehearsal(step,source){
+  const model=S.meta.research?.rehearsal?.model;
+  if(step==='model_control'&&realModel(model)&&!await modelKeyReady())return;
+  await run('research_action',{action:source==='api'?'rehearsal_api':'rehearsal',step},value=>{S.meta.research=value;render();});
 }
 document.addEventListener('click',async event=>{
   const b=event.target.closest('button');
@@ -556,7 +656,8 @@ document.addEventListener('click',async event=>{
       if(b.dataset.settingsTab){S.settingsTab=b.dataset.settingsTab;render();return;}
       if(b.dataset.pickSetting){const path=await pick(b.dataset.pickSetting);if(path)$('#'+b.dataset.target).value=path;return;}
       if(b.dataset.researchStep){await run('research_action',{action:'step',step:b.dataset.researchStep},value=>{S.meta.research=value;render();});return;}
-      if(b.dataset.rehearsalStep){await run('research_action',{action:'rehearsal',step:b.dataset.rehearsalStep},value=>{S.meta.research=value;render();});return;}
+      if(b.dataset.rehearsalStep){await startRehearsal(b.dataset.rehearsalStep,b.dataset.source);return;}
+      if(b.dataset.review){await run('research_action',{action:b.dataset.review,sha256:b.dataset.sha},value=>{S.meta.research=value;render();});return;}
       if(b.dataset.researchAnswer){await run('research_action',{action:b.dataset.researchAnswer},value=>{S.meta.research=value;render();});return;}
       if(b.dataset.labAction){let path=null;if(b.dataset.labAction==='transfer'){path=await pick('plan');if(!path)return;}await run('lab_action',{action:b.dataset.labAction,path},value=>{S.lab=value;renderLab();});return;}
     }
@@ -575,6 +676,7 @@ document.addEventListener('change',event=>{
   const target=event.target;
   if(target.dataset.fileCheck){target.checked?S.selected.add(target.dataset.fileCheck):S.selected.delete(target.dataset.fileCheck);updateSelection();}
   if(target.id==='all-files'){visibleFiles().forEach(row=>target.checked?S.selected.add(row.object_id):S.selected.delete(row.object_id));updateSelection();}
+  if(target.id==='model-choice')S.modelChoice=target.value;
   if(target.id==='reduce-motion'){S.reduced=target.checked;document.body.classList.toggle('reduced',S.reduced);}
 });
 document.addEventListener('input',event=>{
@@ -600,6 +702,10 @@ document.addEventListener('submit',async event=>{
       if(remember){try{keychainState(await native('keychain_save',{vm_credential,lab_credential}));toast('Slaptažodžiai išsaugoti macOS Keychain.');}catch(error){toast(error.message,true);}}
       render();});
     vm_credential=lab_credential='';
+  }
+  if(form.id==='model-form'){
+    const args={model:$('#model-choice').value,limit_usd:Number($('#model-limit').value)};document.activeElement?.blur();
+    await run('model_access',args,value=>{S.meta.research=value;S.modelChoice=null;render();toast('Modelis ir išlaidų riba išsaugoti.');});
   }
   if(form.id==='settings-form')await run('settings',{vm_bundle:$('#vm_bundle').value,disk_image:$('#disk_image').value},()=>toast('Programos keliai išsaugoti.'));
   if(form.id==='local-form')await run('local_control',{selected:[...form.querySelectorAll('input:checked')].map(v=>v.value)},value=>{S.results=value.results;$('#local-output').textContent='Kontrolė baigta. '+value.report.files.length+' failų atsakymai išsaugoti; darbo kopijos išvalytos.';toast('Vietinė kontrolė baigta.');});

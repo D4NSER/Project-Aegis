@@ -78,10 +78,10 @@ class CostTableTests(Base):
             row("E2", "evaluation", "NOT_DETECTED", "NOT_RUN")]}          # planned but not run
         out = cost_table.tables(self.log.records(), report)
         self.assertEqual(out["costs.csv"].splitlines(), [
-            "task,attempts,requests,repairs,refusals,unusable,failures,model_seconds,manual_wait_seconds,"
-            "researcher_changes,usable,usable_of",
-            "code_variant,5,9,4,1,3,2,9.5,60.0,1,2,5",
-            "rule,1,2,1,0,0,0,1.0,0.0,0,1,1"])
+            "task,attempts,requests,repairs,refusals,unusable,failures,no_result,model_seconds,manual_wait_seconds,"
+            "researcher_changes,input_tokens,output_tokens,cost_usd,usable,usable_of",
+            "code_variant,5,9,4,1,3,2,0,9.5,60.0,1,0,0,0.0,2,5",
+            "rule,1,2,1,0,0,0,0,1.0,0.0,0,0,0,0.0,1,1"])
         generation_rows = out["generation.csv"].splitlines()
         self.assertEqual(generation_rows[0], "task,subject,attempts,ACCEPTED,COMPILE_FAIL,DUPLICATE,FUNC_FAIL,"
                                              "FUNC_INCONCLUSIVE,REFUSED,usable,usable_of")

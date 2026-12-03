@@ -11,13 +11,16 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
+import claude_api
 import research_session
 from desktop_backend import DesktopBackend
-from test_research_lab import FakeVM, LOCAL, STATE_A, STATE_F
+from test_claude_api import KEY, MODEL, Service, message
+from test_research_lab import ACTIVE_F, FakeVM, LOCAL, STATE_A, STATE_F, TOOLCHAIN, register_states
 
 SNAPSHOT = "Aegis-Inert-" + "5" * 16
 TOKEN = "c" * 32
@@ -124,15 +127,14 @@ class SessionTests(unittest.TestCase):
         view = self.settle()
         self.assertTrue(view["connected"])
         self.assertNotIn("fixture", json.dumps(view))
-        # The recompile control runs on the operator's toolchain snapshot, so it is open once connected.
-        self.assertEqual(self.allowed(), ["register_a", "build_control"])
+        self.assertEqual(self.allowed(), ["register_a"])
         with self.assertRaisesRegex(ValueError, "neprieinamas"):
             self.session.submit("step", "av_control")
         self.session.submit("step", "register_a")
         view = self.settle()
         self.assertTrue(view["steps"][0]["result"]["ok"], view["status"])
         self.assertIn("sutampa su laukiamu", view["status"])
-        self.assertEqual(self.allowed(), ["eicar_realtime", "make_f", "build_control"])
+        self.assertEqual(self.allowed(), ["eicar_realtime", "make_f"])
         # The real-time control needs the lab desktop: the session waits for the operator.
         self.session.submit("step", "eicar_realtime")
         view = self.settle(waiting=True)
@@ -167,8 +169,13 @@ class SessionTests(unittest.TestCase):
         self.session.submit("connect", ("vm-fixture", "lab-fixture"))
         view = self.settle()
         phases = {p["id"]: p for p in view["rehearsal"]["phases"]}
-        self.assertTrue(phases["plan"]["allowed"])
-        self.assertFalse(any(p["allowed"] for key, p in phases.items() if key != "plan"))
+        # A plan names both VM states, so it is not offered before they are registered.
+        self.assertFalse(any(p["allowed"] for p in phases.values()))
+        with self.assertRaisesRegex(ValueError, "užregistruok būsenas"):
+            self.session.submit("rehearsal", "plan")
+        register_states(self.panel)
+        phases = {p["id"]: p for p in self.session.snapshot()["rehearsal"]["phases"]}
+        self.assertEqual([key for key, p in phases.items() if p["allowed"]], ["plan"])
         with self.assertRaisesRegex(ValueError, "iš eilės"):
             self.session.submit("rehearsal", "functionality")
         self.assertFalse(self.session.lab_ready())
@@ -180,6 +187,50 @@ class SessionTests(unittest.TestCase):
             (run / name).write_text(json.dumps({"expected_comparison": {}}))
         phases = {p["id"]: p for p in research_session.rehearsal_view(self.panel)["phases"]}
         self.assertEqual([key for key, p in phases.items() if p["next"]], ["plan"])
+
+    def test_the_connection_check_needs_the_key_and_never_returns_it(self):
+        self.session.transport = service = Service(message("I received it."))
+        self.session.submit("connect", ("vm-fixture", "lab-fixture"))
+        self.settle()
+        with mock.patch.object(claude_api, "sdk_version", return_value="2.16.0"):
+            with self.assertRaisesRegex(ValueError, "API raktą"):
+                self.session.submit("model_check")
+            for bad in ("", "short", None, "has space " + "x" * 20):
+                with self.assertRaisesRegex(ValueError, "Netinkamas"):
+                    self.session.set_model_key(bad)
+            self.session.set_model_key(KEY)
+            with self.assertRaisesRegex(ValueError, "išlaidų ribą"):
+                self.session.submit("model_check")
+            claude_api.save_access(self.panel, MODEL, 5)
+            register_states(self.panel)
+            with self.assertRaisesRegex(ValueError, "Patikrink ryšį"):
+                self.session.submit("rehearsal_api", "plan")
+            self.session.submit("model_check")
+            view = self.settle()
+            self.assertIn("Ryšys patvirtintas", view["history"])
+            self.assertEqual((view["model"]["key_loaded"], view["model"]["calls"], view["model"]["missing"]), (True, 1, None))
+            self.assertNotIn(KEY, json.dumps(view))
+            self.assertEqual(len(service.bodies), 1)
+            # No VM step belongs to it.
+            self.assertEqual(list((self.panel / "research-lab" / "cycles").glob("*")), [])
+        self.session.disconnect()
+        self.assertIsNone(self.session.model_key)
+
+    def test_a_rehearsal_is_planned_for_the_real_model_only_when_chosen(self):
+        claude_api.save_access(self.panel, MODEL, 5)
+        register_states(self.panel)
+        claude_api.neutral_check(self.panel, key=KEY, transport=Service(message("I received it.")))
+        self.session.submit("connect", ("vm-fixture", "lab-fixture"))
+        self.settle()
+        with mock.patch.object(claude_api, "sdk_version", return_value="2.16.0"), \
+                mock.patch.object(research_session.ResearchSession, "run_rehearsal") as planned:
+            with self.assertRaisesRegex(ValueError, "neprieinamas"):
+                self.session.submit("rehearsal_api", "model_control")
+            self.session.submit("rehearsal", "plan")
+            self.settle()
+            self.session.submit("rehearsal_api", "plan")
+            self.settle()
+        self.assertEqual([c.args for c in planned.call_args_list], [("plan", "simulated"), ("plan", "api")])
 
     def test_cancel_stops_the_step_without_a_result(self):
         self.session.submit("connect", ("vm-fixture", "lab-fixture"))
@@ -205,7 +256,7 @@ class SessionTests(unittest.TestCase):
         view = self.settle()
         self.assertIn("Nepavyko", view["status"])
         self.assertFalse(view["steps"][0]["result"]["ok"])
-        self.assertEqual(self.allowed(), ["register_a", "build_control"])
+        self.assertEqual(self.allowed(), ["register_a"])
 
 
 class FusionStartTests(unittest.TestCase):
@@ -272,6 +323,7 @@ class OutcomeTests(unittest.TestCase):
 
     def test_a_rehearsal_cycle_does_not_replace_a_standalone_control(self):
         panel = Path(self.temp.name) / "panel"
+        register_states(panel, SNAPSHOT)
         cycles = panel / "research-lab" / "cycles"
         for action, step, request in (
             ("av", "av_control", {"run_id": "run-rehearsal"}),
@@ -282,11 +334,44 @@ class OutcomeTests(unittest.TestCase):
             with self.subTest(action=action):
                 standalone = cycles / ("cycle-control-" + action)
                 rehearsal = cycles / ("cycle-rehearsal-" + action)
-                write(standalone / "cycle.json", {"action": action, "started_at_utc": "2026-11-28T10:00:00Z"})
-                write(rehearsal / "cycle.json", {"action": action, "started_at_utc": "2026-11-28T11:00:00Z"})
+                place = {"state": "A", "snapshot": SNAPSHOT} if action == "av" else {"state": "F", "snapshot": ACTIVE_F}
+                write(standalone / "cycle.json", {"action": action, "started_at_utc": "2026-11-28T10:00:00Z", **place})
+                write(rehearsal / "cycle.json", {"action": action, "started_at_utc": "2026-11-28T11:00:00Z", **place})
                 write(rehearsal / "request.json", request)
                 _, results = research_session.step_results(panel)
                 self.assertEqual(standalone.name, results[step]["cycle"])
+
+
+    def test_results_of_an_earlier_state_f_are_not_shown_as_current(self):
+        panel = Path(self.temp.name) / "panel"
+        root = panel / "research-lab"
+        old = "Aegis-StateF-" + "8" * 16
+        write(root / "states" / "F.json", {"state": "F", "snapshot": old})
+        write(root / "cycles" / "cycle-old" / "cycle.json",
+              {"action": "eicar_custom", "started_at_utc": "2026-11-28T10:00:00Z", "state": "F", "snapshot": old})
+        write(root / "builds" / "build-old" / "expected.json",
+              {"written_at_utc": "2026-11-29T10:00:00+00:00", "snapshot": TOOLCHAIN})
+        states, results = research_session.step_results(panel)
+        self.assertEqual((states, results), ({"A": None, "F": None}, {}))
+        register_states(panel, SNAPSHOT)
+        states, results = research_session.step_results(panel)
+        self.assertEqual(states["F"]["snapshot"], ACTIVE_F)
+        self.assertNotIn("eicar_custom", results)
+        self.assertNotIn("build_control", results)
+        write(root / "cycles" / "cycle-new" / "cycle.json",
+              {"action": "eicar_custom", "started_at_utc": "2026-11-27T10:00:00Z", "state": "F", "snapshot": ACTIVE_F})
+        self.assertEqual(research_session.step_results(panel)[1]["eicar_custom"]["cycle"], "cycle-new")
+
+    def test_making_f_is_shown_from_its_own_probe_not_the_base_copys(self):
+        panel = Path(self.temp.name) / "panel"
+        register_states(panel, SNAPSHOT)
+        for name, state, at in (("cycle-base", "A", "12:00"), ("cycle-F-MSVC", "F", "12:05")):
+            write(panel / "research-lab" / "cycles" / name / "cycle.json",
+                  {"action": "probe", "started_at_utc": "2026-12-03T" + at + ":00Z", "state": state, "snapshot": TOOLCHAIN})
+        (panel / "research-lab" / "states" / "F-MSVC.json").unlink()
+        self.assertEqual(research_session.step_results(panel)[1]["make_f"]["cycle"], "cycle-F-MSVC")
+        (panel / "research-lab" / "states" / "A.json").unlink()
+        self.assertNotIn("register_a", research_session.step_results(panel)[1])
 
 
 class BackendTests(unittest.TestCase):
@@ -318,6 +403,22 @@ class BackendTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Neatpažintas"):
             self.bridge.research = SimpleNamespace(busy=False, submit=lambda *a: None, snapshot=lambda: {})
             self.bridge.dispatch("research_action", {"action": "run_anything"})
+
+    def test_model_access_is_saved_and_the_key_is_passed_on_without_an_echo(self):
+        view = self.bridge.dispatch("model_access", {"model": MODEL, "limit_usd": 5})
+        self.assertEqual(view["model"]["access"]["model"], MODEL)
+        with self.assertRaisesRegex(ValueError, "palaikomų"):
+            self.bridge.dispatch("model_access", {"model": "claude-unknown", "limit_usd": 5})
+        with self.assertRaisesRegex(ValueError, "prisijunk"):
+            self.bridge.dispatch("model_key", {"api_key": KEY})
+        self.bridge.research = session = research_session.ResearchSession(self.bridge.workspace.root, {})
+        self.addCleanup(session.disconnect)
+        arguments = {"api_key": KEY}
+        view = self.bridge.dispatch("model_key", arguments)
+        self.assertTrue(view["model"]["key_loaded"])
+        self.assertNotIn(KEY, json.dumps([view, arguments]))
+        with self.assertRaisesRegex(ValueError, "nebelaukia"):
+            self.bridge.dispatch("research_action", {"action": "approve", "sha256": "a" * 64})
 
 
 if __name__ == "__main__":

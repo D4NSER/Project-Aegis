@@ -40,7 +40,9 @@ COMMENTS_ONLY = ORIGINAL.replace("/* Harmless control: writes its token to a fil
 TEMPLATES = {"code_variant": "Restructure this program without changing its behaviour.\n{behaviour}\n```c\n{original_source}```",
              "code_repair": "The variant did not pass these checks:\n{feedback}",
              "rule": "Write one YARA rule for this file description:\n{description}",
-             "rule_repair": "The rule did not pass these checks:\n{feedback}"}
+             "rule_repair": "The rule did not pass these checks:\n{feedback}",
+             "rule_control": "Write one YARA rule that matches this file by its text {marker}:\n{description}",
+             "rule_control_repair": "The control rule did not pass these checks:\n{feedback}"}
 SETTINGS = {"temperature": 0.2, "max_output_tokens": 4000}
 
 

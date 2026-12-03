@@ -7,7 +7,8 @@ content. For one rehearsal or research run folder this removes:
 * the collection's object files and the derived variant files;
 * the planned copies of control programs and the files written for checks,
   the code control's original source, model-written sources and built programs;
-* the model exchange texts (requests and responses), the prepared responses
+* the model exchange texts (requests and responses, also the whole answers
+  received through the API), the prepared responses
   of a simulated model, and the rule-request packages, whose descriptions are
   strings taken from file content.
 
@@ -45,6 +46,7 @@ def candidates(panel, run_id):
                                     (root / "control", "code*/*.exe", "control/"),
                                     (root / "control", "code*/*.c", "control/"),
                                     (root / "model" / "exchanges", "*/*.txt", "model/exchanges/"),
+                                    (root / "model" / "api", "*/*.json", "model/api/"),
                                     (root / "rules", "package-*.json", "rules/")):
         for path in sorted(folder.glob(pattern)) if folder.is_dir() else []:
             if path.is_file() and not path.is_symlink():
@@ -93,7 +95,7 @@ def cleanup(panel, run_id, *, retention_days, apply=False, now=None):
         if aegis.digest(path) != item["sha256"]:
             raise ValueError("A file changed after its removal was recorded: " + item["path"])
         path.unlink()
-    for folder in (root / "model" / "exchanges",):
+    for folder in (root / "model" / "exchanges", root / "model" / "api"):
         for session in sorted(folder.glob("*")) if folder.is_dir() else []:
             if session.is_dir() and not any(session.iterdir()):
                 session.rmdir()

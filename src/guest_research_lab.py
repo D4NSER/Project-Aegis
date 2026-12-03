@@ -18,11 +18,14 @@ Runs inside the Windows guest from a kit that the host prepared. Actions:
 * functionality  - files are launched under Process Monitor exactly as their
                    functionality card says; the run records and the CSV export
                    go back to the host, which applies the card evaluator;
-* build          - the toolchain snapshot: one harmless C source is compiled
+* build          - state F (its copy holds the toolchain): one harmless C source is compiled
                    for x64 with the installed MSVC Build Tools (ARM64-hosted
                    compiler) and fixed settings, in a fixed folder that must be
                    absent before the build; the output's hash and PE machine
                    are reported, and the host fetches the file.
+
+Builds and functionality runs start only in the state the request names and
+report the Defender state read before and after the work.
 
 Nothing here changes protection, network or license settings. A failed
 action leaves a failure record instead of a report.
@@ -466,6 +469,19 @@ def write_new(path, value):
     scan.write_new(path, value)
 
 
+def in_state(system, expected, work):
+    """Run `work` only in the named state and add the Defender readings before and after it to its report."""
+    if expected not in scan.STATE_REALTIME:
+        raise ValueError("The request must name the state it is for")
+    before, error = scan._state_after_f_startup(system)
+    if not scan.state_matches(before, expected):
+        raise ValueError("STATE_MISMATCH: expected " + expected + ", observed "
+                         + (json.dumps(before) if before else str(error)))
+    value = work()
+    value.update(expected_state=expected, defender_before=before, defender_after=scan._state(system)[0])
+    return value
+
+
 def perform(system, action, request, root):
     """The report for one action; `root` is the kit folder holding the request."""
     if action in ELEVATED and not system.elevated():
@@ -498,11 +514,12 @@ def perform(system, action, request, root):
         except (subprocess.TimeoutExpired, OSError):
             value["yara_version"] = None
     elif action == "build":
-        value = control_build(system, request, root)
+        value = in_state(system, request.get("expected_state"), lambda: control_build(system, request, root))
     elif action == "functionality":
         runs = [{**f, "path": str(root / f["path"])} for f in request["files"]]
-        value = functionality(system, request["card"], runs, procmon=request["procmon"],
-                              procmon_sha256=request["procmon_sha256"], work=work)
+        value = in_state(system, request.get("expected_state"), lambda: functionality(
+            system, request["card"], runs, procmon=request["procmon"], procmon_sha256=request["procmon_sha256"],
+            work=work))
     else:
         raise ValueError("Unknown laboratory action")
     code = root / "src" / ("guest_research_scan.py" if action in {"av", "yara"} else "guest_research_lab.py")

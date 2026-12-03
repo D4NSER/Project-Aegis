@@ -303,10 +303,15 @@ operator approves Windows UAC. No report within the waiting limit is a
 timeout, not a result; a guest failure record is shown and kept.
 
 Commands: `register-a --snapshot NAME` records an existing baseline as state A
-after a probe; `make-f` boots state A, shows the operator the manual steps
-(Tamper Protection off, real-time protection off by policy), probes until the
-guest is really in state F, removes the probe kit and creates an
-`Aegis-StateF-*` cold snapshot; `probe` records Windows build, VMware Tools
+after a probe; `make-f` boots the operator's MSVC copy of state A
+(`Aegis-A-MSVC-x64`), probes that it is really in state A, shows the operator
+the manual steps (Tamper Protection off, real-time protection off by policy),
+probes until the guest is really in state F, removes the probe kit and creates
+the cold snapshot `Aegis-F-MSVC-x64`. It is registered as
+`states/F-MSVC.json` together with the versions of A, the MSVC copy and F and
+the differences found. This is the one active state F: builds, functionality
+and YARA use it, and nothing falls back to the first state F (`states/F.json`,
+without a compiler), which stays as the record of earlier runs; `probe` records Windows build, VMware Tools
 version, Defender state and policy; `eicar-realtime` (A) measures how long
 Defender takes to record the official EICAR text for its exact path and keeps
 the recorded source names; `eicar-custom` (F) leaves the text on disk with
@@ -316,7 +321,7 @@ reports with `scan_bridge` or apply the card evaluator. Functionality records
 from these cycles are marked synthetic: they are laboratory controls.
 
 The desktop app's **Laboratorija** section (`src/research_session.py`) runs
-the same seven controls with fixed inputs taken from saved records: the current
+the same controls with fixed inputs taken from saved records: the current
 cold baseline, the verified tool kit that belongs to it and the two managed
 rehearsal programs (their hashes are checked; the card and control rule are
 written once under `research-lab/inputs` and a changed copy is refused). Steps
@@ -326,6 +331,23 @@ requests appear in the page with "continue" and "cancel"; cancelling restores
 the VM. Each step's latest outcome is read back from the cycle records and
 compared with the outcome written down before the run. The section and the
 older control drawer never hold a VM connection at the same time.
+
+Builds and functionality runs name the state they are for. The guest starts
+them only when its own Defender reading matches that state and reports the
+reading before and after the work; the host refuses a report whose observed
+state differs, whatever the snapshot is called. The step "Kontrolinė C programa
+pagal kortelę" builds the original control program (`src/code_control.py`) in
+state F and runs it there under its card; its expectation is written first and
+its outcome shows the snapshot, the observed state, the compiler and the card
+result. Results recorded in another snapshot than the registered one are
+history and are not shown as current.
+
+The step "Naujo kodo kelias be modelio" walks the path of new code without a
+model: three hand-written versions of the same program, none of them among the
+prepared responses, each wait for the researcher's decision, are compiled and
+checked. The first does not compile, the second writes another text, the third
+is correct; `COMPILE_FAIL`, `FUNC_FAIL`, `ACCEPTED` is written down as the
+expectation first. Its records name no model (`no-model-hand-written-versions`).
 
 The first laboratory run (2026-11-28) showed that Defender's real-time
 protection in this guest records a file when it is opened, not when it is
@@ -423,6 +445,60 @@ the C sources and built programs of the code control. A retry reuses completed
 model attempts and sets aside an interrupted build's files. Rehearsals with
 earlier frozen plans keep their original protocol version and comparison groups.
 
+From 2026-12-03 (protocol `rehearsal-2026-12-03`) the code control runs in the
+active state F like every other functionality check. The plan records which
+registered states A and F it was frozen with, and every phase stops if another
+state is registered later. The original program is built and checked under its
+card before the model is asked, so its result does not depend on the model. The
+compared environment is what the guest reported in each build and run.
+
+### The two controls answered by the real model
+
+A new plan says who answers the rule control and the code control: the
+simulated model, as before, or the real one. The rule session for the
+calibration target keeps its prepared responses either way, and the plan, the
+result view and the export say so. With the real model the frozen comparison
+covers only the laboratory's part: that the API answered with the chosen model,
+that each control has exactly one recorded attempt, and the original program's
+environment, build and card result. What the model should achieve is written
+down separately (`model_expectation`) and shown beside its result; missing it
+is a valid outcome and does not change the comparison.
+
+`src/claude_api.py` sends one request per call through the official SDK with
+its retries off and no other model to fall back to. The models offered take no
+`temperature`, so none is sent; thinking is adaptive and the effort, the token
+limit and the prices used for the cost figures are part of the frozen setup.
+The task texts name every requirement that is checked. One initial request and
+at most three repairs are allowed; a refusal ends the attempt.
+
+Every call is written to `model-calls/` before it is sent and again when it
+ends. The ledger covers all runs and the connection check. A call is not sent
+when its highest possible cost does not fit the limit; a call without a
+recorded end, or one where the service may have answered, counts at its highest
+cost. Whole answers are kept in the run's private folder before they are used,
+so a repeated laboratory step reads the same answer again. A failed call stops
+the phase as a technical obstacle; after three failed calls for one request the
+attempt ends as `API_ERROR`. `RESPONSE_INCOMPLETE` (an answer cut off or empty)
+and `RESEARCHER_STOPPED` are separate too: none of these three counts as the
+model's failure, and nothing replaces the missing answer. All calls, also those
+of earlier runs, are listed in the final report with their cost; the invoice
+is the authority on what was charged.
+
+Received C code is shown whole, with its headers and the calls the original
+does not make. The researcher approves or stops it and cannot edit it; the
+decision is kept with the code's SHA-256. Only answers to this one control are
+built, with the fixed settings, in the VM without a network.
+
+The key is typed into a native window, kept in the login Keychain (account
+`anthropic-api`) and passed straight to the backend, which holds it in memory
+for the session. It is not in settings, records, process arguments or exports.
+Real calls need the `anthropic` package in the Python named by `AegisPython`
+(checked with 2.16.0); it is imported only when a call is made. The connection
+check sends one neutral sentence, never a control task, and must have succeeded
+with the chosen model and settings before a plan for the real model is accepted.
+`tests/test_claude_api.py` and `tests/test_rehearsal_run.py` use a stand-in
+for the service: no network, key or SDK.
+
 `mode: rehearsal` applies all research-mode evidence checks (validated reports,
 named segments, freeze record and order) but requires synthetic functionality
 records and reports `experiment_results: false`. The run's recorded outcomes
@@ -432,10 +508,10 @@ real guest-side decision code on a fake Windows system.
 
 ### C/C++ control recompilation (laboratory step 8)
 
-The operator prepares a toolchain snapshot (`Aegis-A-MSVC-x64` or
-`Aegis-F-MSVC-x64`: MSVC Build Tools installed offline, network and clipboard
-off); only these names and the managed `Aegis-(Inert|StateA|StateF)-<hex16>`
-names can be reverted. Before the first build the step copies the source into
+The operator prepared the toolchain snapshot `Aegis-A-MSVC-x64` (MSVC Build
+Tools installed offline, network and clipboard off); the active state F,
+`Aegis-F-MSVC-x64`, is made from it and builds run there. Only these names and
+the managed `Aegis-(Inert|StateA|StateF)-<hex16>` names can be reverted. Before the first build the step copies the source into
 a new comparison folder together with its expectation (x64, identical
 outputs); the folder is published by renaming only after both are written.
 Both builds use that frozen copy, each from a fresh revert of the snapshot,
@@ -486,7 +562,7 @@ outcome table and the cost tables only.
 
 `src/retention.py` (dry run unless `--apply`) refuses a run that is unfinished
 or whose retention period has not ended. It removes the collection files,
-derived variants, control copies, model exchange texts, prepared simulated
+derived variants, control copies, model exchange texts and whole API answers, prepared simulated
 responses and rule-request packages; the list with sizes and SHA-256 is
 written to `retention.partial.json` before the first removal and renamed to
 `retention.json` at the end. Only recorded files whose hashes still match are
@@ -504,7 +580,8 @@ refused. Request and response texts go only to a private exchange folder; the
 log keeps their SHA-256 hashes. `SimulatedAdapter` answers from prepared
 responses; `ManualAdapter` waits for a researcher's pasted response and stops
 the session as pending until it exists; its duration is the researcher's wait,
-fixed when the response is first taken and summarised apart from model time.
+fixed when the response is first taken and summarised apart from model time;
+`claude_api.ClaudeAdapter` asks the real model.
 The setup ID covers model, access, mode, settings and templates and is
 recomputed on loading, so an edited setup record is refused. Each attempt is
 logged once: finishing it twice, writing its record twice or a copied record

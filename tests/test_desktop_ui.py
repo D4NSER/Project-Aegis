@@ -34,15 +34,15 @@ const run = code => vm.runInContext(code, context);
 """
 
 A_SNAPSHOT = "Aegis-Inert-5f00a4094864a29a"
-F_SNAPSHOT = "Aegis-StateF-8a2c7c8c8c6f687e"
+F_SNAPSHOT = "Aegis-F-MSVC-x64"
 
 
 def research(**extra):
     value = {"session_open": True, "connected": True, "busy": False, "running": None, "status": "", "waiting": None, "history": "",
              "stage": None, "running_uac": False, "copy": None,
              "states": {"A": {"snapshot": A_SNAPSHOT}, "F": {"snapshot": F_SNAPSHOT}},
-             "steps": [{"id": "build_control", "title": "C/C++", "state": "A·MSVC", "result": {"ok": True}}],
-             "rehearsal": {"phases": [{"id": "model_control", "title": "Modelio kontrolės", "state": "F · A·MSVC"}]}}
+             "steps": [{"id": "build_control", "title": "C/C++", "state": "F", "result": {"ok": True}}],
+             "rehearsal": {"phases": [{"id": "model_control", "title": "Modelio kontrolės", "state": "F"}]}}
     value.update(extra)
     return value
 
@@ -71,7 +71,7 @@ class DesktopPageTests(unittest.TestCase):
         self.assertEqual("Windows išjungta", self.render(self.meta(), "vmName()"))
 
     def test_only_the_copy_in_use_is_marked_when_a_phase_uses_two(self):
-        for copy, tile in ((F_SNAPSHOT, "Apsauga išjungta"), ("Aegis-A-MSVC-x64", "Kompiliatorius")):
+        for copy, tile in ((F_SNAPSHOT, "Apsauga išjungta"), (A_SNAPSHOT, "Apsauga įjungta")):
             html = self.render(self.meta(busy=True, running="model_control", stage="run", copy=copy),
                                "labVm(S.meta.research)")
             self.assertEqual(1, html.count("Naudojama dabar"), copy)
@@ -96,15 +96,90 @@ class DesktopPageTests(unittest.TestCase):
                                     ("Windows paleidžiama", "Windows veikia", "Windows atkuriama", "Windows išjungta")])
 
     def test_a_failed_compiler_control_is_not_a_ready_copy(self):
-        failed = [{"id": "build_control", "title": "C/C++", "state": "A·MSVC",
+        failed = [{"id": "build_control", "title": "C/C++", "state": "F",
                    "result": {"ok": False, "summary": "Kompiliavimas nebaigtas"}}]
         state = self.meta(steps=failed)
         html = self.render(state, "labVm(S.meta.research)")
-        tile = html[html.index("Kompiliatorius"):]
+        tile = html[html.index("Apsauga išjungta"):]
         self.assertIn("Kontrolė nepavyko", tile[:tile.index("</div>")])
         self.assertNotIn("Paruošta", tile[:tile.index("</div>")])
-        self.assertEqual("2 iš 3 paruoštos", self.render(state, "readiness(S.meta.research)[0][1]"))
-        self.assertEqual("3 iš 3 paruoštos", self.render(self.meta(), "readiness(S.meta.research)[0][1]"))
+        self.assertEqual("2 iš 2 paruoštos", self.render(self.meta(), "readiness(S.meta.research)[0][1]"))
+        missing = self.meta(states={"A": {"snapshot": A_SNAPSHOT}, "F": None})
+        self.assertEqual("1 iš 2 paruoštos", self.render(missing, "readiness(S.meta.research)[0][1]"))
+
+    def model(self, **extra):
+        return {"models": [{"id": "claude-opus-4-8", "title": "Claude Opus 4.8", "usd_per_mtok": {"input": 5, "output": 25}}],
+                "access": {"model": "claude-opus-4-8", "limit_usd": 5}, "key_loaded": False, "sdk": "2.16.0", "calls": 1,
+                "spent_usd": 0.01, "check": None, "missing": None, **extra}
+
+    def test_the_researcher_chooses_who_answers_a_new_rehearsal(self):
+        rehearsal = {"phases": [{"id": "plan", "title": "Planas", "state": "Mac", "allowed": True}]}
+        html = self.render(self.meta(rehearsal=rehearsal, model=self.model()), "labNow(S.meta.research)")
+        self.assertIn('data-rehearsal-step="plan" data-source="api"  title=""', html)
+        self.assertIn("Su imituotu modeliu", html)
+        html = self.render(self.meta(rehearsal=rehearsal, model=self.model(missing="Patikrink ryšį.")),
+                           "labNow(S.meta.research)")
+        self.assertIn('data-source="api" disabled', html)
+        self.assertIn("Tikram modeliui dar trūksta: Patikrink ryšį.", html)
+        ops = self.render(self.meta(rehearsal=rehearsal, model=self.model()), """
+            (async () => {
+                startRehearsal('plan', 'api');const first = requests.at(-1);S.busy = false;
+                startRehearsal('plan');const second = requests.at(-1);S.busy = false;
+                S.meta.research.rehearsal.model = {source: 'api', access: {model: 'm'}};
+                startRehearsal('model_control');const third = requests.at(-1);
+                return [first.args.action, second.args.action, third.native];
+            })()
+        """)
+        # Before the real model is asked, the key goes from the Keychain to the backend.
+        self.assertEqual(ops, ["rehearsal_api", "rehearsal", "model_key_load"])
+
+    def test_the_model_panel_shows_access_without_the_key(self):
+        html = self.render({**self.meta(model=self.model()), "labModel": True}, "labNow(S.meta.research)")
+        for text in ("claude-opus-4-8 · iki 5,00 USD", "kreipinių: 1", "neįvestas", "Įvesti raktą…", "dar neatlikta"):
+            self.assertIn(text, html)
+        self.assertIn('data-action="model-check" disabled', html)
+        self.assertNotIn('type="password"', html)
+
+    def test_received_code_is_shown_whole_and_escaped(self):
+        review = {"subject": "code-original", "sha256": "a" * 64, "source": "#include <stdio.h>\nint main(void){return 0;}",
+                  "headers": ["<stdio.h>"], "new_calls": ["fputs"]}
+        state = self.meta(busy=True, running="model_control", review=review, model=self.model())
+        html = self.render(state, "labNow(S.meta.research)")
+        self.assertIn("#include &lt;stdio.h&gt;\nint main(void){return 0;}", html)
+        self.assertIn('data-review="approve" data-sha="' + "a" * 64, html)
+        self.assertIn("fputs", html)
+        self.assertNotIn("textarea", html)
+        self.assertIn("lab-zones reviewing", self.render(state, "researchPage()"))
+
+    def test_the_result_tells_who_answered_and_how_each_file_was_judged(self):
+        turn = {"turn": 0, "kind": "initial", "elapsed_seconds": 3, "cost_usd": 0.02}
+        call = {"sent_at_utc": None, "purpose": "control", "run_id": "r", "task": "rule_control", "turn": 0,
+                "status": "ANSWERED", "error": None, "model_returned": "claude-opus-4-8", "cost_usd": 0.02}
+        report = {"mode": "rehearsal_run", "run_id": "r", "comparison": {"accounting": True}, "series_reports": 6, "files": [],
+                  "costs": {}, "incomplete_checks": {}, "program": {"plan": {"commit": "c" * 40, "clean": True}},
+                  "model": {"source": "api", "access": {"model": "claude-opus-4-8"}, "prepared_tasks": ["rule"],
+                            "original": {"snapshot": F_SNAPSHOT, "state": "F", "realtime_protection": False, "compiled": True,
+                                         "machine": "AMD64", "compiler": "19.44", "functionality": "PASS", "reasons": []},
+                            "controls": {
+                                "code": {"outcome": "REFUSED", "requests": 1, "met": False, "no_model_result": False,
+                                         "expectation": {}, "turns": [{**turn, "status": "REFUSED", "compiled": None,
+                                                                       "functionality": None, "reasons": []}]},
+                                "rule": {"outcome": "REJECTED_CHANGED_COPY_MATCH", "requests": 1, "met": False,
+                                         "no_model_result": False, "expectation": {},
+                                         "turns": [{**turn, "status": "REJECTED_CHANGED_COPY_MATCH", "marker": True,
+                                                    "changed": True}]}},
+                            "calls": {"all": 2, "this_run": 1, "answered": 1, "spent_usd": 0.02, "list": [
+                                {**call, "run_id": "earlier", "status": "FAILED", "error": "APITimeoutError"}, call]}}}
+        state = {"resultKey": "r", "result": {"summary": {"title": "Bandymas", "date": None}, "report": report}}
+        summary = self.render(state, "resultDetail()")
+        for text in ("Repeticija su tikru modeliu dviem kontrolėms", "Tikras modelis claude-opus-4-8", "atitiko kortelę",
+                     "modelis atsisakė", "failą su eilute pažymėjo, failą be jos pažymėjo"):
+            self.assertIn(text, summary)
+        detail = self.render({**state, "resultView": "model"}, "resultDetail()")
+        for text in ("nepasiektas; tai galiojantis kontrolės rezultatas", "Iš viso 2, šioje repeticijoje 1",
+                     "ankstesnė repeticija", "nepavyko (APITimeoutError)", "cccccccccccc", "Iš anksto parengti atsakymai"):
+            self.assertIn(text, detail)
+        self.assertIn("atsakė tikras modelis", self.render({**state, "resultView": "costs"}, "resultDetail()"))
 
     def test_a_record_that_cannot_be_opened_shows_why(self):
         state = {"meta": {"vm": {"state": "stopped"}}, "results": [{"key": "r1", "title": "Bandymas", "mode": "rehearsal_run"}],

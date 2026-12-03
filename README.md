@@ -25,13 +25,17 @@ functionality record, without executing anything.
 Windows ARM VM, one cold cycle per check, with `src/guest_research_lab.py` in
 the guest: state A and F snapshots, EICAR calibration controls, AV, YARA and
 functionality runs under Process Monitor, each restored before the next.
-The desktop app's Laboratorija section runs these seven controls step by step,
+The desktop app's Laboratorija section runs these controls step by step,
 and `src/rehearsal_run.py` joins them into one rehearsal run with harmless
 stand-ins: frozen plan, `run_guard` requests, one report series and
 rehearsal-mode accounting (never reported as experiment results).
 `src/model_adapter.py`, `src/generation.py` and `src/generation_log.py` fix the
-model setup, run generation sessions through simulated or manual adapters,
+model setup, run generation sessions through simulated, manual or API adapters,
 log every attempt with hashes only, and evaluate the two model controls;
+`src/claude_api.py` reaches the chosen Claude model from the control computer
+(never from the VM) for these two harmless controls only, with a spending limit
+and a ledger of every call; tests and simulated rehearsals need neither a key
+nor the `anthropic` package;
 `src/cost_table.py` turns the checked log into the costs and failures tables.
 A finished rehearsal appears under Results as a checked record (comparisons
 recomputed against the plan, costs recounted from the log); its export is
@@ -39,7 +43,8 @@ previewed first and blocked by the S2 check if it would carry file content,
 model texts, personal paths or e-mail addresses. `src/retention.py` removes a
 run's object files, variants and model texts once the retention period ends,
 keeping hashes, outcomes and costs (dry run by default).
-Laboratory passwords can optionally be kept in the macOS Keychain, and the
+Laboratory passwords can optionally be kept in the macOS Keychain, where the API
+key of the real model is kept too, and the
 encrypted VM is started by opening it in Fusion, so non-elevated controls run
 without manual steps after a one-time setup.
 The demonstration uses inert text and explicitly simulated responses. It does

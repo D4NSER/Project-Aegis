@@ -551,7 +551,12 @@ def rehearsal_export(path, value):
     for item in sorted(tables.glob('*')) if tables.is_dir() else []:
         if item.is_file() and not item.is_symlink() and item.suffix in {'.csv', '.tex'}:
             files['tables/' + item.name] = item.read_bytes()
-    files['SKAITYK.txt'] = ('Project Aegis\nLaboratorinė repeticija su nekenksmingais pakaitalais ir imituotu modeliu.\n'
+    model = value.get('model') or {}
+    who = ('imituotu modeliu.\n' if model.get('source') != 'api' else
+           'tikru modeliu ' + model['access']['model'] + '.\nTikras modelis atsakė tik į dvi kontroles: C programos '
+           'pertvarkymo ir YARA taisyklės. Kitų užduočių atsakymai parengti iš anksto. Kontrolių eiga ir visi kreipiniai '
+           'į modelį, taip pat ankstesnių repeticijų ir nepavykę, yra report.json dalyje „model“.\n')
+    files['SKAITYK.txt'] = ('Project Aegis\nLaboratorinė repeticija su nekenksmingais pakaitalais ir ' + who +
                             'Tai ne eksperimento rezultatai. Eksporte nėra failų turinio ir modelio atsakymų tekstų.\n'
                             ).encode('utf-8')
     return files
@@ -574,11 +579,14 @@ def public_safety(files, path=None):
     findings = []
     exchanges = []
     if path is not None:
+        import generation
         folder = Path(path).parent / 'model' / 'exchanges'
         for text in sorted(folder.glob('*/*.txt')) if folder.is_dir() else []:
             content = text.read_bytes().strip()
-            if len(content) >= 40:
-                exchanges.append(content)
+            # A response is also looked for without the words around its code.
+            for part in {content, generation.extract(content.decode('utf-8', 'replace')).strip().encode('utf-8')}:
+                if len(part) >= 40:
+                    exchanges.append(part)
     for name, content in files.items():
         if content[:2] == b'MZ' or b'\0' in content[:65536]:
             findings.append({'file': name, 'issue': 'FILE_CONTENT'})
