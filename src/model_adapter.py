@@ -125,7 +125,8 @@ class PendingResponse(Exception):
 
 
 class SimulatedAdapter:
-    """Prepared responses: {"task:subject:candidate:turn": {"text": ...} or {"refused": true}}."""
+    """Prepared responses: {"task:subject:candidate:turn": {"text": ...}, {"refused": true} or {"error": reason}};
+    an error entry stands for an answer that never arrived (as after the API's last failed call)."""
     mode = "simulated"
 
     def __init__(self, script):
@@ -138,6 +139,8 @@ class SimulatedAdapter:
         if key not in self.script:
             raise ValueError("No prepared response for " + key)
         entry = self.script[key]
+        if entry.get("error"):
+            return {"text": None, "refused": False, "elapsed_seconds": 0.0, "error": str(entry["error"])}
         if entry.get("refused") is True:
             return {"text": entry.get("text", ""), "refused": True, "elapsed_seconds": entry.get("elapsed", 0.0)}
         return {"text": entry["text"], "refused": False, "elapsed_seconds": entry.get("elapsed", 0.0)}

@@ -174,18 +174,25 @@ def load_functionality(records, workspace):
     return result
 
 
-def catalog_rows(catalog, functionality):
+def catalog_rows(catalog, functionality, built=None):
     """Manifest rows for selected catalogue originals and benign files.
 
     Variants and control copies are produced later in the private workspace and
     are appended as their own manifest rows; catalogue objects with a parent are
-    therefore rejected here rather than guessed.
+    therefore rejected here rather than guessed. `built` maps an object given as
+    source code to the file built from it ({"sha256", "path", "format",
+    "architecture"}, path relative to the workspace): that file is what the
+    detectors check, so the row names it instead of the catalogue's source.
     """
     rows = []
+    built = built or {}
     for object_id, selection in sorted(catalog["selection"].items()):
         if not selection["split"]:
             continue
         item = catalog["objects"][object_id]
+        if object_id in built:
+            item = {**item, **{k: built[object_id][k] for k in ("sha256", "format", "architecture")},
+                    "relative_path": None, "built_path": built[object_id]["path"]}
         source = catalog["sources"][item["source_id"]]
         if item["parent_id"]:
             raise ValueError("Catalogue variants need generation records; register them separately: " + object_id)
@@ -196,12 +203,13 @@ def catalog_rows(catalog, functionality):
             functionality.get(item["sha256"], ("NOT_RUN", "", ""))
         rows.append(dict(zip(aegis.SAMPLE_FIELDS, [
             object_id, item["project_id"], item["family_id"] if kind != "benign" else "", selection["split"], kind,
-            "", "", "", item["sha256"], aegis.COLLECTION_PREFIX + item["relative_path"], status, card, evidence,
+            "", "", "", item["sha256"], item.get("built_path") or aegis.COLLECTION_PREFIX + item["relative_path"],
+            status, card, evidence,
             source["title"], source["version"], item["label_basis"], item["format"], item["architecture"]])))
     return rows
 
 
-def build_manifest(catalog, workspace, assignments, functionality_records=(), derived_rows=()):
+def build_manifest(catalog, workspace, assignments, functionality_records=(), derived_rows=(), built=None):
     """Catalogue rows plus derived (variant/control-copy) rows, validated as one manifest.
 
     The catalogue selection must match the frozen assignment records, and the
@@ -209,7 +217,7 @@ def build_manifest(catalog, workspace, assignments, functionality_records=(), de
     """
     workspace = aegis.external_path(workspace)
     check_coverage(catalog, assignments)
-    rows = catalog_rows(catalog, load_functionality(functionality_records, workspace))
+    rows = catalog_rows(catalog, load_functionality(functionality_records, workspace), built)
     originals = {row["sample_id"] for row in rows if row["kind"] == "original"}
     for row in derived_rows:
         if row["kind"] not in {"variant", "control_copy"} or row["parent_id"] not in originals:

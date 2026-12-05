@@ -12,7 +12,13 @@ of this program are built, always with the fixed settings. A source that is
 not one of the caller's prepared texts is compiled only after the researcher
 has seen it and approved it; they can stop it, but not edit it. The decision is
 kept with the source's SHA-256.
+
+A run on selected catalogue files uses the same checks for its own originals:
+the caller names the original's text, card and subject, the original is built
+twice (the second build is its control copy) and every version of it goes
+through the same decision, build and card check.
 """
+import difflib
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -110,26 +116,33 @@ def observed(cycle):
             "defender_unchanged": report["defender_before"] == report["defender_after"]}
 
 
-def review(source):
-    """What the researcher is shown beside an unprepared source: its headers and the calls the original does not make."""
+def review(source, original=ORIGINAL, subject=SUBJECT):
+    """What the researcher is shown beside an unprepared source: the whole text, its differences from the
+    original, its headers and the calls the original does not make."""
     def calls(text):
         bare = STRINGS.sub('""', text)
         defined = set(re.findall(r"\b([A-Za-z_]\w*)\s*\([^;{}]*\)\s*\{", bare))
         return set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", bare)) - defined - C_WORDS
-    return {"subject": SUBJECT, "sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(), "source": source,
+    diff = list(difflib.unified_diff(original.splitlines(), source.splitlines(), "original", "received",
+                                     lineterm="", n=2))
+    return {"subject": subject, "sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(), "source": source,
+            "original_sha256": hashlib.sha256(original.encode("utf-8")).hexdigest(),
+            "diff": diff[:2000], "changed_lines": sum(1 for line in diff[2:] if line[:1] in "+-"),
             "headers": re.findall(r"^\s*#\s*include\s*([<\"][^>\"\n]+[>\"])", source, re.M),
-            "new_calls": sorted(calls(source) - calls(ORIGINAL))}
+            "new_calls": sorted(calls(source) - calls(original))}
 
 
 class CodeControl:
     """The checks of one set of versions, recorded in `folder` as they are made (`checks.json`)."""
 
     def __init__(self, lab, folder, *, original, card, work_base, run_id=None, prepared=(), approve=None,
-                 decided=None):
+                 decided=None, original_source=ORIGINAL, subject=SUBJECT):
         """`original`, `card`: the frozen files; `prepared`: source texts fixed by the caller's plan;
         `approve(item)` -> True/False asks the researcher about any other source; `decided` keeps
-        their earlier answers {SHA-256: bool}, so a repeated VM cycle does not ask again."""
+        their earlier answers {SHA-256: bool}, so a repeated VM cycle does not ask again;
+        `original_source`, `subject`: the original's text (the frozen file must hold exactly it) and its name."""
         self.lab, self.folder, self.original, self.card = lab, Path(folder), Path(original), Path(card)
+        self.original_source, self.subject = original_source, subject
         self.work_base, self.run_id = PureWindowsPath(work_base), run_id
         self.prepared, self.approve, self.decided = set(prepared), approve, dict(decided or {})
         self.folder.mkdir(parents=True, exist_ok=False)
@@ -155,9 +168,25 @@ class CodeControl:
         return entry
 
     def build_original(self):
-        if hashlib.sha256(ORIGINAL.encode("utf-8")).hexdigest() != aegis.digest(self.original):
+        if hashlib.sha256(self.original_source.encode("utf-8")).hexdigest() != aegis.digest(self.original):
             raise ValueError("The code control accepts only the prepared original C fixture")
         return self._build("original", self.original, compiled_only=True)
+
+    def build_control_copy(self):
+        """The original's second build under the same settings, from a fresh restore: its control copy."""
+        if "original" not in self.checks["builds"]:
+            raise ValueError("The original is built first")
+        if hashlib.sha256(self.original_source.encode("utf-8")).hexdigest() != aegis.digest(self.original):
+            raise ValueError("The original source changed after its first build")
+        return self._build("control-copy", self.original, compiled_only=True)
+
+    def use_original(self, entry, binary):
+        """Check versions beside an original built earlier in this run: its build record and file are reused."""
+        if "original" in self.checks["builds"] or not entry.get("compiled") or aegis.digest(binary) != entry["sha256"]:
+            raise ValueError("Only the run's own built original can be reused")
+        (self.folder / "original.exe").write_bytes(Path(binary).read_bytes())
+        self.checks["builds"]["original"] = {**entry, "file": "original.exe", "reused": True}
+        self.save()
 
     def allow(self, source):
         """Prepared texts need no decision; anything else is shown to the researcher first, whole and unedited."""
@@ -167,7 +196,7 @@ class CodeControl:
         if digest not in self.decided:
             if self.approve is None:
                 raise ValueError("The code control accepts only the prepared C fixtures")
-            self.decided[digest] = self.approve(review(source)) is True
+            self.decided[digest] = self.approve(review(source, self.original_source, self.subject)) is True
         approved = self.decided[digest]
         self.checks["decisions"].append({"source_sha256": digest, "approved": approved,
                                          "at_utc": datetime.now(timezone.utc).isoformat()})
@@ -178,7 +207,7 @@ class CodeControl:
         """The `build` step of a generation session: a compile failure is an answer with its errors."""
         if not self.allow(source):
             return {"compiled": None, "errors": [], "binary_sha256": None, "stopped": True}
-        name = "variant-%d" % len(self.checks["builds"])
+        name = "variant-%d" % len([key for key in self.checks["builds"] if key.startswith("variant-")] + [None])
         path = self.folder / (name + ".c")
         path.write_bytes(source.encode("utf-8"))
         entry = self._build(name, path, compiled_only=False)

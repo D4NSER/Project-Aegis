@@ -101,7 +101,8 @@ class SessionTests(unittest.TestCase):
         if action == "probe":
             return {"kind": "lab_probe", "run_id": request["run_id"], "defender": dict(self.state),
                     "state": "A" if self.state["RealTimeProtectionEnabled"] else "F",
-                    "active_network_adapters": [], "windows": {"CurrentBuild": "26300", "UBR": 1}}
+                    "active_network_adapters": [], "windows": {"CurrentBuild": "26300", "UBR": 1},
+                    "vmware_tools": {"version": "13.1.5"}}
         if action == "eicar_realtime":
             return {"kind": "eicar_realtime_control", "run_id": request["run_id"], "status": "DETECTED",
                     "source_verdict": "SUPPORTED", "seconds_to_record": 1.5,
@@ -247,6 +248,27 @@ class SessionTests(unittest.TestCase):
         self.assertIsNone(view["steps"][1]["result"])
         with self.assertRaisesRegex(ValueError, "nieko nelaukiama"):
             self.session.submit("continue")
+
+    def test_a_from_the_msvc_copy_is_offered_once_and_then_needs_new_a_checks(self):
+        """State A registered again from the MSVC copy: the earlier A checks no longer count."""
+        register_states(self.panel)
+        record = self.panel / "research-lab" / "states" / "F-MSVC.json"
+        value = json.loads(record.read_text())
+        record.write_text(json.dumps({**value, "defender": dict(STATE_F), "windows": {"CurrentBuild": "26300", "UBR": 1},
+                                      "vmware_tools": {"version": "13.1.5"}}))
+        self.vm.snapshots.update({name: dict(self.vm.snapshots[SNAPSHOT]) for name in (TOOLCHAIN, ACTIVE_F)})
+        self.session.submit("connect", ("vm-fixture", "lab-fixture"))
+        self.settle()
+        self.assertIn("register_a_toolchain", self.allowed())
+        self.session.submit("step", "register_a_toolchain")
+        view = self.settle()
+        result = next(s for s in view["steps"] if s["id"] == "register_a_toolchain")["result"]
+        self.assertTrue(result["ok"], (result, view["status"]))
+        self.assertIn("sutampa su F", result["summary"])
+        self.assertEqual(view["states"]["A"]["snapshot"], TOOLCHAIN)
+        self.assertNotIn("register_a_toolchain", self.allowed())
+        self.assertNotIn("av_control", self.allowed())  # the EICAR calibration must be repeated in the new A
+        self.assertTrue((self.panel / "research-lab" / "states" / "A.json").is_file())
 
     def test_a_guest_in_the_wrong_state_is_shown_as_a_mismatch(self):
         self.state = STATE_F

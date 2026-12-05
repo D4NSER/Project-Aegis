@@ -132,12 +132,15 @@ def code_attempt(*, log, adapter, store, setup, templates, subject, candidate, o
         return finish("FUNC_INCONCLUSIVE", list(result.get("reasons", [])) or [result["status"]], **artifacts)
 
 
-def rule_attempt(*, log, adapter, store, setup, templates, package, candidate, check_rule, decide, feedback):
+def rule_attempt(*, log, adapter, store, setup, templates, package, candidate, check_rule, decide, feedback,
+                 values=None, require=None):
     """One rule for one calibration target. `check_rule(text)` -> the four-field results record (state F);
     `decide(text, results)` -> `rule_workflow.accept_rule` decision; `feedback(results)` ->
-    `rule_workflow.repair_feedback` (compile errors and calibration responses only)."""
+    `rule_workflow.repair_feedback` (compile errors and calibration responses only). `values`: further
+    fixed template values (e.g. the rule name the run requires); `require(text)` -> None, or a static
+    rejection (status, details) found before any YARA run, such as another rule name than the required one."""
     session = Session(log, adapter, store, setup, templates, "rule", package["target_id"], candidate, "rule")
-    prompt = render(templates["rule"], {"description": json.dumps(package["description"], indent=1)})
+    prompt = render(templates["rule"], {"description": json.dumps(package["description"], indent=1), **(values or {})})
     kind, history = "initial", []
     while True:
         response = session.ask(prompt, kind)
@@ -146,6 +149,9 @@ def rule_attempt(*, log, adapter, store, setup, templates, package, candidate, c
             return session.attempt.finish(outcome, reasons, turn_statuses=history + [outcome]), None
         text = extract(response["text"])
         static = rule_workflow.static_check(text, package["description"])
+        if static["status"] == "PASSED" and require is not None and require(text):
+            status, details = require(text)
+            static = {"status": status, "details": list(details)}
         if static["status"] != "PASSED":
             decision, repair = {"status": static["status"], "details": static["details"]}, \
                 {"static_check": static["details"]}

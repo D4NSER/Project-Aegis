@@ -42,6 +42,11 @@ STATE_OF = {"eicar_realtime": "A", "av": "A", "eicar_custom": "F", "yara": "F", 
 # YARA share it. The first state F (states/F.json, without a compiler) stays as earlier runs recorded it.
 STATE_RECORDS = {"A": "A", "F": "F-MSVC"}
 F_BASE, F_SNAPSHOT = "Aegis-A-MSVC-x64", "Aegis-F-MSVC-x64"
+# State A may later be registered again from that same MSVC copy (real-time protection on), so that A and F
+# share Windows, VMware Tools and Defender versions. That record (states/A-MSVC.json) is then the active A;
+# the first A record stays unchanged as the history of earlier runs.
+A_TOOLCHAIN_RECORD = "A-MSVC"
+VERSION_KEYS = ("defender_engine", "defender_product", "defender_signatures", "windows", "vmware_tools")
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 REPORT_LIMIT = 4 * 1024 * 1024
 CSV_LIMIT = 128 * 1024 * 1024
@@ -95,13 +100,22 @@ def snapshot_name(value):
     return value
 
 
+def state_record_path(lab_root, name):
+    """Where the active record of a state is: A from the MSVC copy once registered, otherwise the first A."""
+    states = Path(lab_root) / "states"
+    if name == "A" and (states / (A_TOOLCHAIN_RECORD + ".json")).is_file():
+        return states / (A_TOOLCHAIN_RECORD + ".json")
+    return states / (STATE_RECORDS[name] + ".json")
+
+
 def load_state(lab_root, name):
     """The active registered state, or None; state F is never replaced by its earlier record."""
-    path = Path(lab_root) / "states" / (STATE_RECORDS[name] + ".json")
+    path = state_record_path(lab_root, name)
     if not path.is_file():
         return None
     record = read_json(path)
-    if record.get("state") != name or (name == "F" and record.get("snapshot") != F_SNAPSHOT):
+    if record.get("state") != name or (name == "F" and record.get("snapshot") != F_SNAPSHOT) \
+            or (path.stem == A_TOOLCHAIN_RECORD and record.get("snapshot") != F_BASE):
         raise ValueError("State record mismatch: " + name)
     snapshot_name(record["snapshot"])
     return record
@@ -282,8 +296,10 @@ class ResearchLab:
             raise ValueError("State " + name + " is not registered yet")
         return record
 
-    def _register(self, name, snapshot, probe_cycle, report, note, **more):
-        path = self.root / "states" / (STATE_RECORDS[name] + ".json")
+    def _register(self, name, snapshot, probe_cycle, report, note, *, record=None, **more):
+        path = self.root / "states" / ((record or STATE_RECORDS[name]) + ".json")
+        if path.exists():
+            raise ValueError("A state record is never replaced: " + path.name)
         write_json(path, {"schema": 1, "kind": "lab_state", "state": name, "snapshot": snapshot,
                           "registered_at_utc": now(), "probe_cycle": probe_cycle.name,
                           "probe_sha256": digest(probe_cycle / "report.json"), "defender": report["defender"],
@@ -503,6 +519,33 @@ class ResearchLab:
         cycle, report = self.cycle("probe", {}, state="A", snapshot=snapshot,
                                    check=lambda _, value: self._check_probe(value, "A"))
         return self._register("A", snapshot, cycle, report, "Existing prepared baseline; real-time protection on")
+
+    def register_a_from_toolchain(self):
+        """Register the MSVC copy (real-time protection on) as state A, so that A and F share their versions.
+
+        The copy is the one state F was made from. It is checked in its own cold
+        cycle and registered only when it is in state A, has no network and its
+        Windows, VMware Tools and Defender engine, product and signature versions
+        equal those of the registered state F. The first A record is kept as it
+        is and named in the new record, with its hash.
+        """
+        path = self.root / "states" / (A_TOOLCHAIN_RECORD + ".json")
+        if path.exists():
+            raise ValueError("State A is already registered from the MSVC copy")
+        earlier, f = self.state("A"), self.state("F")
+        first = self.root / "states" / (STATE_RECORDS["A"] + ".json")
+        cycle, report = self.cycle("probe", {}, state="A", snapshot=F_BASE,
+                                   check=lambda _, value: self._check_probe(value, "A"))
+        versions = {"A": state_versions(report), "F": state_versions(f), "earlier_A": state_versions(earlier)}
+        differences = sorted(key for key in VERSION_KEYS if versions["A"][key] != versions["F"][key])
+        if differences or any(versions["A"][key] in (None, "None.None") for key in VERSION_KEYS):
+            raise ValueError("The MSVC copy's versions differ from state F or were not read: "
+                             + json.dumps({key: [versions["A"][key], versions["F"][key]] for key in VERSION_KEYS}))
+        return self._register("A", F_BASE, cycle, report,
+                              "MSVC copy that state F was made from; real-time protection on; versions equal to F",
+                              record=A_TOOLCHAIN_RECORD, versions=versions, differences_from_f=differences,
+                              replaces={"record": "states/" + first.name, "snapshot": earlier["snapshot"],
+                                        "sha256": digest(first), "probe_cycle": earlier["probe_cycle"]})
 
     def make_f(self, attempts=3):
         """Make the active state F from the MSVC copy of state A; earlier states and copies are left as they are."""

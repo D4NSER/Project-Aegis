@@ -36,7 +36,9 @@ def load_freeze(workspace, relative, run_id=None):
     workspace = aegis.external_path(workspace)
     path = aegis.local_file(workspace, relative)
     record = json.loads(path.read_text(encoding="utf-8"))
-    if (not isinstance(record, dict) or set(record) != FREEZE_FIELDS or record["kind"] != "ruleset_freeze"
+    # A record lists the targets the model ended without a rule only when there are some.
+    if (not isinstance(record, dict) or set(record) - {"ended_without_rule"} != FREEZE_FIELDS
+            or record["kind"] != "ruleset_freeze"
             or record["status"] not in aegis.RULESET_STATUSES):
         raise ValueError("Invalid freeze record: " + relative)
     if datetime.fromisoformat(str(record["frozen_at_utc"]).replace("Z", "+00:00")).utcoffset() is None:

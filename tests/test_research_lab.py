@@ -6,6 +6,7 @@ a cycle's kit; the fake guest answers each action with a scripted report.
 The EICAR text is never written: the fake system only records the request.
 """
 import base64
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -655,6 +656,40 @@ class HostLabTests(unittest.TestCase):
         self.assertEqual(record["differences_from_a"], ["vmware_tools"])
         self.assertEqual((record["versions"]["A"]["vmware_tools"], record["versions"]["F"]["vmware_tools"]),
                          ("13.0", "13.1"))
+
+    def make_states(self):
+        self.register()
+        self.lab.prompt = self.turn_off
+        self.lab.make_f()
+        self.state = STATE_A  # the MSVC copy itself was never changed: protection is on there
+
+    def test_a_is_registered_again_from_the_msvc_copy_and_the_first_record_stays(self):
+        self.make_states()
+        first = self.workspace / "research-lab" / "states" / "A.json"
+        before = first.read_bytes()
+        record = self.lab.register_a_from_toolchain()
+        self.assertEqual((record["state"], record["snapshot"]), ("A", TOOLCHAIN))
+        self.assertEqual(record["differences_from_f"], [])
+        self.assertEqual(record["replaces"]["snapshot"], "Aegis-Inert-" + "5" * 16)
+        self.assertEqual(record["replaces"]["sha256"], hashlib.sha256(before).hexdigest())
+        self.assertEqual(first.read_bytes(), before)
+        self.assertEqual(vm_research_lab.load_state(self.workspace / "research-lab", "A")["snapshot"], TOOLCHAIN)
+        self.assertEqual(self.vm.calls[-2:], ["shutdown", "revert:" + TOOLCHAIN])
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            self.lab.register_a_from_toolchain()
+
+    def test_a_from_the_msvc_copy_needs_protection_on_and_the_versions_of_f(self):
+        self.make_states()
+        self.state = STATE_F
+        with self.assertRaisesRegex(ValueError, "not in state A"):
+            self.lab.register_a_from_toolchain()
+        self.state = {**STATE_A, "AntivirusSignatureVersion": "1.463.999.0"}
+        with self.assertRaisesRegex(ValueError, "differ from state F"):
+            self.lab.register_a_from_toolchain()
+        self.assertFalse((self.workspace / "research-lab" / "states" / "A-MSVC.json").exists())
+        self.assertEqual(vm_research_lab.load_state(self.workspace / "research-lab", "A")["snapshot"],
+                         "Aegis-Inert-" + "5" * 16)
+        self.assertEqual(self.vm.calls[-1], "revert:" + TOOLCHAIN)
 
     def test_av_check_needs_uac_and_validates_the_report(self):
         self.register()

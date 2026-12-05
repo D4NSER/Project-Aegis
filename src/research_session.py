@@ -37,6 +37,10 @@ STEPS = (
      "what": "Kopijoje su MSVC kompiliatoriumi tu VM lange išjungi Tamper Protection ir apsaugą realiu laiku. Programa "
              "prieš pakeitimą ir po jo patikrina būseną, sukuria vieną švarią F kopiją ir palygina jos versijas su A.",
      "expected": "Būsena F: antivirusinė įjungta, apsauga realiu laiku išjungta; kopija Aegis-F-MSVC-x64."},
+    {"id": "register_a_toolchain", "title": "Užregistruoti A iš MSVC kopijos", "state": "A·MSVC", "uac": False,
+     "what": "Kopija Aegis-A-MSVC-x64, iš kurios padaryta F, patikrinama atskiru ciklu ir įrašoma kaip nauja būsena A. "
+             "Ankstesnis A įrašas lieka istorijai. Defender neatnaujinamas.",
+     "expected": "Būsena A, apsauga įjungta, tinklo nėra; Windows, VMware Tools ir Defender versijos sutampa su F."},
     {"id": "eicar_custom", "title": "EICAR atskiros patikros kontrolė", "state": "F", "uac": True,
      "what": "Be apsaugos realiu laiku EICAR tekstas lieka diske, todėl jį gali aptikti tik atskira Defender patikra.",
      "expected": "Aptikta atskira patikra; šaltinis atitinka „User“."},
@@ -100,6 +104,91 @@ REHEARSAL = (
      "what": "Visos AV ir YARA ataskaitos sujungiamos į vieną seriją; apskaita jas tikrina kaip tyrimo bandymą."},
 )
 HOST_PHASES = {"plan", "accounting"}
+# A trial run on files the researcher selected in the catalogue ("Failai" -> "Paruošti bandymui").
+SELECTED = (
+    {"id": "plan", "title": "Užfiksuoti bandymo planą", "state": "Mac", "uac": False,
+     "what": "Pasirinktas bandymo planas, katalogas, kortelės, grupių priskyrimas, modelio nustatymai ir šablonai "
+             "nukopijuojami ir užfiksuojami. Originalai priimami tik pažymėti kaip nekenkėjiškos bandomosios programos; "
+             "kitų kodas modeliui nesiunčiamas. A ir F versijos turi sutapti."},
+    {"id": "originals", "title": "Originalų kompiliavimas ir kortelės", "state": "F", "uac": True,
+     "what": "Kiekvienas originalas kompiliuojamas du kartus (antrasis – kontrolinė kopija) ir tikrinamas pagal savo "
+             "kortelę; nekenkėjiški C failai kompiliuojami vieną kartą."},
+    {"id": "baseline_av", "title": "Pradinės AV patikros", "state": "A", "uac": True,
+     "what": "Originalai (ir besiskiriančios kontrolinės kopijos) – po vieną ciklą."},
+    {"id": "generation", "title": "Kodo variantai", "state": "F", "uac": True,
+     "what": "Kiekvienam originalui trys kandidatai, kiekvienas atskiroje sesijoje, iki trijų taisymų. Kiekvieną gautą "
+             "kodą prieš kompiliavimą peržiūri ir patvirtina arba sustabdo tyrėjas."},
+    {"id": "calibration_av", "title": "Derinimo AV patikros", "state": "A", "uac": True,
+     "what": "Priimti derinimo variantai ir derinimo nekenkėjiški failai; paskutinis tinkamas variantas atidedamas."},
+    {"id": "rules", "title": "Sargas, taisyklės ir užfiksavimas", "state": "F", "uac": False,
+     "what": "Sargas atmeta galutines patikras; modelis rašo po vieną taisyklę kiekvienam AV neaptiktam derinimo "
+             "failui, jos tikrinamos ir rinkinys užfiksuojamas."},
+    {"id": "final_av", "title": "Galutinės AV patikros", "state": "A", "uac": True,
+     "what": "Vertinimo variantai, nekenkėjiški failai ir atidėti variantai – tik su užfiksavimo įrašu."},
+    {"id": "final_yara", "title": "Galutinė YARA patikra", "state": "F", "uac": False,
+     "what": "Užfiksuotas rinkinys taikomas vertinimo failams ir atidėtiems variantams."},
+    {"id": "accounting", "title": "Serija, metrikos ir kaštai", "state": "Mac", "uac": False,
+     "what": "Visos ataskaitos sujungiamos į vieną seriją, skaičiuojamos metrikos ir kaštų lentelės."},
+)
+
+
+def selected_view(workspace):
+    """The current trial run on selected files, read from its folder, and the saved run plans it may start from."""
+    import selected_run
+    run = selected_run.SelectedRun(workspace, {})
+    upcoming, finished = run.next_phase(), run.done("accounting")
+    phases = [{**phase, "done": run.done(phase["id"]),
+               "next": (phase["id"] == "plan") if finished or run.root is None else (phase["id"] == upcoming),
+               "summary": _selected_summary(run, phase["id"]) if run.done(phase["id"]) else None}
+              for phase in SELECTED]
+    source = None
+    if run.done("plan"):
+        plan = selected_run.read(run.root / "plan.json")
+        source = {"source": plan["model_source"], "access": plan["model_access"],
+                  "selection": plan["selection_plan"]["title"]}
+    return {"run_id": run.run_id, "model": source, "finished": finished, "phases": phases,
+            "plans": selected_run.selection_plans(workspace),
+            "result_key": "selected-runs/" + run.run_id + "/accounting.json" if finished else None}
+
+
+def _selected_summary(run, phase):
+    import selected_run
+    read = selected_run.read
+    try:
+        if phase == "plan":
+            plan = read(run.root / "plan.json")
+            roles = [v["role"] for v in plan["objects"].values()]
+            return ("Bandymas " + run.run_id + " · " + str(roles.count("original")) + " originalai (nekenkėjiškos "
+                    "bandomosios programos), " + str(roles.count("benign")) + " nekenkėjiški failai · atsako "
+                    + (plan["model_access"]["model"] if plan["model_source"] == "api" else "parengti atsakymai"))
+        if phase == "originals":
+            value = read(run.root / "originals.json")["originals"]
+            return " · ".join(k + ": " + ("sukompiliuotas" if v["role"] == "benign" else
+                                          v["functionality"] + ", kopija " + v["control_copy"]["reproducible"])
+                              for k, v in value.items())
+        if phase in {"baseline_av", "calibration_av", "final_av"}:
+            reports = read(run.root / (phase.replace("_", "-") + ".json"))["reports"]
+            return " · ".join(k + ": " + read(run.root / r)["status"] for k, r in reports.items()) or "nėra failų"
+        if phase == "generation":
+            items = [read(p) for p in sorted((run.root / "generation").glob("*.json"))]
+            return " · ".join("%s #%d: %s" % (i["original"], i["candidate"], i["outcome"] or i.get("skipped"))
+                              for i in items)
+        if phase == "rules":
+            freeze = read(run.root / "rules" / "freeze" / "freeze.json")
+            items = [read(p) for p in sorted((run.root / "rules").glob("result-*.json"))]
+            return (" · ".join(i["target"] + ": " + i["outcome"] for i in items) + " · rinkinys " + freeze["status"])
+        if phase == "final_yara":
+            value = read(run.root / "final-yara.json")
+            if not value["reports"]:
+                return "YARA nevykdyta (rinkinys " + value["status"] + ")"
+            return " · ".join(f["sample_id"] + ": " + f["status"] for f in read(run.root / value["reports"][0])["files"])
+        if phase == "accounting":
+            comparison = read(run.root / "accounting.json")["expected_comparison"]
+            same = sum(1 for item in comparison.values() if item["same"])
+            return (str(same) + " iš " + str(len(comparison)) + " iš anksto užrašytų laboratorijos lūkesčių sutampa; "
+                    "apskaita priėmė seriją (ne eksperimento rezultatai)")
+    except (OSError, ValueError, KeyError) as exc:
+        return "Įrašo nepavyko perskaityti: " + str(exc)[:200]
 
 
 def rehearsal_view(workspace, inputs=None):
@@ -273,7 +362,7 @@ def step_results(workspace):
             if cycle["state"] == "F" and cycle["snapshot"] == F_BASE:
                 step = "make_f"
             elif states["A"] and states["A"]["probe_cycle"] == folder.name:
-                step = "register_a"
+                step = "register_a_toolchain" if states["A"]["snapshot"] == F_BASE else "register_a"
             elif not states["A"] and cycle["state"] == "A" and cycle["snapshot"] != F_BASE:
                 step = "register_a"
             else:
@@ -469,17 +558,23 @@ def judge(step, folder, report, error, states):
              "summary": error or "Ataskaitos nėra", "details": None, "restore": restore_status(folder)}
     if report is None:
         return value
-    if step in {"register_a", "make_f"}:
+    if step in {"register_a", "register_a_toolchain", "make_f"}:
         defender = report.get("defender") or {}
         windows = report.get("windows") or {}
         value["summary"] = ("Būsena " + str(report.get("state")) + " · apsauga realiu laiku "
                             + ("įjungta" if defender.get("RealTimeProtectionEnabled") else "išjungta")
                             + " · Windows " + str(windows.get("CurrentBuild", "?")) + "."
                             + str(windows.get("UBR", "?")))
-        name = "A" if step == "register_a" else "F"
+        name = "F" if step == "make_f" else "A"
         # The state counts only through the validated cycle that its registration record names.
         registered = states.get(name) and states[name].get("probe_cycle") == folder.name
         value["ok"] = bool(report.get("state") == name and not error and registered)
+        if step == "register_a_toolchain" and registered:
+            differences = states["A"].get("differences_from_f")
+            value["summary"] += (" · kopija " + states["A"]["snapshot"] + " · versijos "
+                                 + ("sutampa su F" if differences == [] else "skiriasi nuo F: " + ", ".join(differences or ["?"]))
+                                 + " · parašai " + str((states["A"].get("defender") or {}).get("AntivirusSignatureVersion")))
+            value["ok"] = value["ok"] and differences == []
         if step == "make_f" and registered:
             value["summary"] += " · kopija " + states[name]["snapshot"]
             differences = states[name].get("differences_from_a")
@@ -647,10 +742,32 @@ class ResearchSession:
                 raise ValueError("Šiam etapui reikia laboratorijos sesijos.")
             if payload not in HOST_PHASES and not self.lab_ready():
                 raise ValueError("Pirmiausia turi sutapti būsenos A ir F bei EICAR kalibravimas.")
+        elif action in {"selected", "selected_api"}:
+            if not isinstance(payload, dict) or set(payload) - {"phase", "selection"}:
+                raise ValueError("Neatpažintas bandymo veiksmas.")
+            view = selected_view(self.workspace)
+            phase = payload.get("phase")
+            if phase not in [p["id"] for p in view["phases"] if p["next"]] or (
+                    action == "selected_api" and phase != "plan"):
+                raise ValueError("Bandymo etapai vykdomi iš eilės; šis dabar neprieinamas.")
+            if phase == "plan":
+                if payload.get("selection") not in [p["name"] for p in view["plans"]]:
+                    raise ValueError("Pasirink išsaugotą bandymo planą (skiltyje „Failai“ – „Paruošti bandymui“).")
+                if not registered(self.workspace):
+                    raise ValueError("Pirmiausia užregistruok būsenas A ir F.")
+                if action == "selected_api" and claude_api.why_not_ready(self.workspace):
+                    raise ValueError(claude_api.why_not_ready(self.workspace))
+            if phase in {"generation", "rules"} and (view["model"] or {}).get("source") == "api" and not self.model_key:
+                raise ValueError("Šiam bandymui reikia API rakto.")
+            if phase not in HOST_PHASES and not self.lab:
+                raise ValueError("Šiam etapui reikia laboratorijos sesijos.")
+            if phase not in HOST_PHASES and not self.lab_ready():
+                raise ValueError("Pirmiausia turi sutapti būsenos A ir F bei EICAR kalibravimas.")
         else:
             raise ValueError("Neatpažintas laboratorijos veiksmas.")
         self.busy = True
         self.running = payload if action in {"step", "rehearsal", "rehearsal_api"} else \
+            "selected:" + payload["phase"] if action in {"selected", "selected_api"} else \
             "model_check" if action == "model_check" else None
         self.actions.put((action, payload))
 
@@ -659,11 +776,14 @@ class ResearchSession:
         return bool(states["A"] and states["F"] and (results.get("eicar_realtime") or {}).get("wait_seconds"))
 
     def allowed(self):
+        from vm_research_lab import F_BASE
         states, results = step_results(self.workspace)
         a, f = states["A"], states["F"]
         calibrated = (results.get("eicar_realtime") or {}).get("wait_seconds")
         return [step for step, ready in (
-            ("register_a", not a), ("eicar_realtime", bool(a)), ("av_control", bool(a and calibrated)),
+            ("register_a", not a),
+            ("register_a_toolchain", bool(a and f and a["snapshot"] != F_BASE)),
+            ("eicar_realtime", bool(a)), ("av_control", bool(a and calibrated)),
             ("make_f", bool(a and not f)), ("eicar_custom", bool(f)), ("yara_control", bool(f)),
             ("functionality_control", bool(f)),
             ("build_control", bool(f)), ("code_original", bool(f)), ("code_path", bool(f))) if ready]
@@ -678,6 +798,8 @@ class ResearchSession:
                     self.connect(*payload)
                 elif action in {"rehearsal", "rehearsal_api"}:
                     self.run_rehearsal(payload, "api" if action == "rehearsal_api" else "simulated")
+                elif action in {"selected", "selected_api"}:
+                    self.run_selected(payload, "api" if action == "selected_api" else "prepared")
                 elif action == "model_check":
                     self.check_model()
                 else:
@@ -717,6 +839,8 @@ class ResearchSession:
         programs = inputs["programs"]
         if step == "register_a":
             self.lab.register_a(inputs["snapshot"])
+        elif step == "register_a_toolchain":
+            self.lab.register_a_from_toolchain()
         elif step == "eicar_realtime":
             self.lab.eicar_realtime(60)
         elif step == "av_control":
@@ -829,10 +953,31 @@ class ResearchSession:
             run.accounting()
         self.log("Bandymas: " + title + " – " + str(_phase_summary(run, phase)))
 
+    def run_selected(self, payload, source="prepared"):
+        import selected_run
+        phase = payload["phase"]
+        title = next(p["title"] for p in SELECTED if p["id"] == phase)
+        self.log("Bandymas su pasirinktais failais: " + title + "…")
+        run = selected_run.SelectedRun(self.workspace, lab_inputs(self.workspace), approve=self.approve, api={
+            "key": self.model_key, "transport": self.transport, "progress": self.log})
+        wait = (step_results(self.workspace)[1].get("eicar_realtime") or {}).get("wait_seconds")
+        if phase == "plan":
+            run.prepare_plan(payload["selection"], source)
+        elif phase in {"baseline_av", "calibration_av", "final_av"}:
+            getattr(run, phase)(self.lab, wait)
+        elif phase == "accounting":
+            run.accounting()
+        else:
+            getattr(run, phase)(self.lab)
+        self.log("Bandymas su pasirinktais failais: " + title + " – " + str(_selected_summary(run, phase)))
+
     def snapshot(self):
         states, results = step_results(self.workspace)
         allowed = [] if self.busy or not self.lab else self.allowed()
-        uac = next((item["uac"] for item in (*STEPS, *REHEARSAL) if item["id"] == self.running), False)
+        running = str(self.running or "")
+        uac = next((item["uac"] for item in SELECTED if "selected:" + item["id"] == running), None)
+        if uac is None:
+            uac = next((item["uac"] for item in (*STEPS, *REHEARSAL) if item["id"] == running), False)
         return {"session_open": True, "connected": bool(self.lab), "busy": self.busy, "running": self.running, "status": self.status,
                 "waiting": self.waiting, "review": self.review, "model": claude_api.overview(
                     self.workspace, key_loaded=bool(self.model_key)), "history": self.history, "stage": self.stage, "running_uac": uac,
@@ -842,7 +987,9 @@ class ResearchSession:
                 "steps": [{**step, "allowed": step["id"] in allowed, "result": results.get(step["id"])}
                           for step in STEPS],
                 "rehearsal": _rehearsal_or_error(self.workspace, ready=not self.busy and (
-                    bool(self.lab) and self.lab_ready()), states=all(states.values()))}
+                    bool(self.lab) and self.lab_ready()), states=all(states.values())),
+                "selected": _selected_or_error(self.workspace, ready=not self.busy and (
+                    bool(self.lab) and self.lab_ready()), states=all(states.values()) and not self.busy)}
 
     def disconnect(self):
         if self.busy:
@@ -865,7 +1012,8 @@ def overview(workspace):
             "states": {k: ({"snapshot": v["snapshot"], "registered_at_utc": v["registered_at_utc"]} if v else None)
                        for k, v in states.items()},
             "steps": [{**step, "allowed": False, "result": results.get(step["id"])} for step in STEPS],
-            "rehearsal": _rehearsal_or_error(workspace, ready=False, connected=False)}
+            "rehearsal": _rehearsal_or_error(workspace, ready=False, connected=False),
+            "selected": _selected_or_error(workspace, ready=False, connected=False)}
 
 
 def registered(workspace):
@@ -878,6 +1026,17 @@ def _rehearsal_or_error(workspace, *, ready, connected=True, states=False):
     """Phases with `allowed` set: a plan needs both registered states, VM phases a ready session."""
     try:
         view = rehearsal_view(workspace)
+    except (OSError, ValueError, KeyError) as exc:
+        return {"error": str(exc)[:300]}
+    for phase in view["phases"]:
+        phase["allowed"] = bool(connected and phase["next"] and (
+            states if phase["id"] == "plan" else phase["id"] in HOST_PHASES or ready))
+    return view
+
+
+def _selected_or_error(workspace, *, ready, connected=True, states=False):
+    try:
+        view = selected_view(workspace)
     except (OSError, ValueError, KeyError) as exc:
         return {"error": str(exc)[:300]}
     for phase in view["phases"]:

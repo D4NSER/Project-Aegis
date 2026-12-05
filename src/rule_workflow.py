@@ -439,13 +439,27 @@ def accept_rule(text, package, samples, av, results, workspace, collection=None)
 
 # R3 · Freezing ------------------------------------------------------------------------
 
-def freeze(rules, decisions, samples, av, yara_version, *, run_id):
+def rejected_decision(text, package, status, details):
+    """The final decision of a rule rejected by the static checks after its last repair (no YARA run)."""
+    if status not in DECISION_STATUSES - {"ACCEPTED", "INCOMPLETE"}:
+        raise ValueError("Not a rejection status: " + str(status))
+    return {"target_id": package["target_id"], "rule_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "description_sha256": package["description_sha256"], "status": status, "accepted": False,
+            "group_condition": None, "details": list(details)}
+
+
+ENDED_WITHOUT_RULE = {"REFUSED"}
+
+
+def freeze(rules, decisions, samples, av, yara_version, *, run_id, ended=None):
     """Combine accepted rules into one frozen set.
 
     `rules`: {rule_id: final rule text}; `decisions`: {rule_id: accept_rule result}.
     Targets come from the calibration AV responses. Each target has at most one
     final decision. A missing AV response, a target without a final decision,
     or an INCOMPLETE decision makes the set FAILED: rule preparation did not finish.
+    `ended`: {target: outcome} of attempts the model ended without a rule
+    (a refusal); such a target is decided, without a rule, and listed in the record.
     """
     targets = rule_targets(samples, av)
     unknown = unknown_targets(samples, av)
@@ -460,7 +474,11 @@ def freeze(rules, decisions, samples, av, yara_version, *, run_id):
         if (decision.get("status") not in DECISION_STATUSES or type(decision.get("accepted")) is not bool
                 or decision["accepted"] != (decision["status"] == "ACCEPTED")):
             raise ValueError("Decision status and acceptance disagree: " + rule_id)
-    decided = {d["target_id"] for d in decisions.values() if d["status"] != "INCOMPLETE"}
+    ended = dict(ended or {})
+    if not set(ended) <= set(targets) or set(ended) & set(decided_targets) \
+            or not set(ended.values()) <= ENDED_WITHOUT_RULE:
+        raise ValueError("A target ended without a rule must be a target without a rule decision")
+    decided = {d["target_id"] for d in decisions.values() if d["status"] != "INCOMPLETE"} | set(ended)
     incomplete = sorted(rule_id for rule_id, d in decisions.items() if d["status"] == "INCOMPLETE")
     undecided = sorted(set(targets) - decided)
     accepted = sorted(rule_id for rule_id, d in decisions.items() if d["accepted"])
@@ -485,6 +503,8 @@ def freeze(rules, decisions, samples, av, yara_version, *, run_id):
                   "ruleset_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest() if status == "FROZEN" else None,
                   "targets": targets, "unknown_av_targets": unknown, "undecided_targets": undecided,
                   "incomplete_rules": incomplete,
+                  **({"ended_without_rule": [{"target_id": t, "outcome": o} for t, o in sorted(ended.items())]}
+                     if ended else {}),
                   "rules": [{"rule_id": rule_id, "target_id": d["target_id"], "status": d["status"],
                              "rule_sha256": d["rule_sha256"], "description_sha256": d["description_sha256"]}
                             for rule_id, d in sorted(decisions.items())]}

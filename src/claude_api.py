@@ -240,9 +240,15 @@ class ClaudeAdapter:
     """Answers one turn of one session of a run, from the saved answer when there is one."""
     mode = "api"
 
-    def __init__(self, panel, folder, setup, *, run_id, limit_usd, key=None, transport=send, progress=None):
+    def __init__(self, panel, folder, setup, *, run_id, limit_usd, key=None, transport=send, progress=None,
+                 purpose="control"):
+        """`purpose` names in the call ledger what the calls are for: "control" (the two model controls) or
+        "trial" (the variants and rules of a run on selected files)."""
         if setup["mode"] != "api" or setup["model_id"] not in MODELS:
             raise ValueError("This setup does not name a model reached through the API")
+        if purpose not in {"control", "trial"}:
+            raise ValueError("Unknown call purpose")
+        self.purpose = purpose
         self.ledger = CallLedger(panel)
         self.folder = aegis.external_path(folder)
         self.model, self.chosen = setup["model_id"], setup["settings"]
@@ -278,7 +284,7 @@ class ClaudeAdapter:
 
     def _ask(self, session, task, subject, candidate, turn, prompt, body):
         """The answer record, or the reason why this turn can have none."""
-        purpose = {"purpose": "control", "run_id": self.run_id, "task": task, "subject": subject,
+        purpose = {"purpose": self.purpose, "run_id": self.run_id, "task": task, "subject": subject,
                    "candidate": candidate, "turn": turn}
         failed = [row for row in self.ledger.calls() if row["status"] != "ANSWERED"
                   and all(row.get(name) == value for name, value in purpose.items())]
