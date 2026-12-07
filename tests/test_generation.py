@@ -133,6 +133,11 @@ class CodeAttemptTests(Base):
         self.assertEqual((record["outcome"], record["repairs"], len(record["turns"])), ("REFUSED", 0, 1))
         self.assertTrue(record["turns"][0]["refused"])
 
+    def test_a_request_without_a_prepared_response_ends_as_a_technical_failure(self):
+        record = self.code({}, 1)
+        self.assertEqual((record["outcome"], record["repairs"], len(record["turns"])), ("API_ERROR", 0, 1))
+        self.assertEqual(record["reasons"], ["NO_PREPARED_RESPONSE"])
+
     def test_compile_errors_are_repaired_within_the_session(self):
         script = {"code_variant:O1:2:0": fenced(BROKEN), "code_variant:O1:2:1": fenced(VARIANT)}
         record = self.code(script, 2)
