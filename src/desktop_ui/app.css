@@ -189,6 +189,8 @@ html,body{overscroll-behavior:none}
 .lab-zones.reviewing{grid-template-columns:minmax(0,3fr) minmax(0,2fr);grid-template-rows:repeat(3,minmax(0,1fr))}
 .lab-zones.reviewing .zone-primary{grid-row:1/-1}
 .review-code{flex:1;min-height:160px;margin:0;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px 14px;border-radius:8px;border:1px solid #30344a;background:#11141f;font-size:12px;line-height:1.5;color:#dfe3f4}
+.review-code.review-diff{flex:none;min-height:0;max-height:26vh}
+.more[open]~.review-code{min-height:96px}
 .model-form{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr) auto;gap:10px;align-items:end}
 .model-form label{display:flex;flex-direction:column;gap:5px;font-size:12px;color:#9ba3be}
 .model-form input,.model-form select{width:100%;padding:9px 11px;font-size:13px;border-radius:8px;border:1px solid #30344a;background:#171a28;color:#edf0fc}
