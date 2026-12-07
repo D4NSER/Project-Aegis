@@ -68,6 +68,8 @@ html,body{overscroll-behavior:none}
 .operator .grow{white-space:pre-line;max-height:34vh;overflow:auto}
 .operator.calm{margin-top:0;background:#1e2234;border-color:#30344a}
 .operator .primary{padding:9px 16px}
+.operator.trial .grow{flex:1 1 100%}
+.operator.trial select{flex:1 1 220px;min-width:0}
 .status-line{font-size:13px;color:#c9cfe3;line-height:1.5}
 .login-form{display:flex;flex-direction:column;gap:10px}.login-form label{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted)}.login-form input[type=password]{padding:9px 12px;font-size:13px}
 .flow-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
