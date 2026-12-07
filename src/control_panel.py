@@ -378,6 +378,49 @@ def save_selection_plan(workspace, catalog, selected, title):
     return path, plan
 
 
+def save_run_plan(workspace, catalog, selected, title):
+    """A trial run's selection: files of both splits under one protocol version, executed by `selected_run`.
+
+    Unlike a selection plan it may span calibration and evaluation; each file keeps the split the
+    catalogue gave it. Saving it runs nothing; the run checks the roles and cards when it starts.
+    """
+    title = title.strip()
+    if not title or len(title) > 100 or any(ord(c) < 32 for c in title):
+        raise ValueError('Plano pavadinimas: nuo 1 iki 100 simbolių.')
+    current = load_catalog(catalog['root'], workspace)
+    if current['catalog_sha256'] != catalog['catalog_sha256']:
+        raise ValueError('Katalogas pasikeitė; prieš planuodamas įkelk jį iš naujo.')
+    rows = verify_selected(current, selected)
+    if not all(r['verified'] for r in rows):
+        raise ValueError('Pasirinktų failų maišos arba dydžiai nesutampa.')
+    protocols, counts = set(), {}
+    for key in selected:
+        item = current['selection'].get(key, {})
+        if item.get('split') not in {'calibration', 'evaluation'}:
+            raise ValueError('Bandymui kiekvienas failas turi būti priskirtas derinimo arba galutinio vertinimo '
+                             'rinkiniui: ' + key)
+        if current['objects'][key]['parent_id']:
+            raise ValueError('Bandymui renkami tik originalai ir nekenkėjiški failai; variantus sukuria eiga: ' + key)
+        protocols.add(item.get('protocol_version', ''))
+        role = 'original' if current['objects'][key]['label'] == 'malicious' else 'benign'
+        counts.setdefault(item['split'], {'original': 0, 'benign': 0})[role] += 1
+    if len(protocols) != 1 or '' in protocols:
+        raise ValueError('Bandymo planui reikia vienos protokolo versijos.')
+    plan = {'run_id': 'plan-' + uuid.uuid4().hex, 'created_at_utc': now(),
+            'title': title, 'mode': 'run_selection_plan', 'status': 'PLAN_ONLY',
+            'experiment_results': False, 'guest_execution': False, 'vm_restore_verified': False,
+            'counts': counts, 'protocol_version': protocols.pop(),
+            'catalog_sha256': current['catalog_sha256'],
+            'sources': {current['objects'][key]['source_id']: current['sources'][current['objects'][key]['source_id']]
+                        for key in selected},
+            'files': [{**r, 'split': current['selection'][r['object_id']]['split'],
+                       'metadata': current['objects'][r['object_id']]} for r in rows]}
+    folder = owned_directory(workspace, 'plans')
+    path = folder / (plan['run_id'] + '.json')
+    write_json(path, plan)
+    return path, plan
+
+
 def result_paths(workspace):
     root = Path(workspace)
     entries = []
@@ -386,7 +429,8 @@ def result_paths(workspace):
                           ('lab-preparation','preparation-*/report.json'),
                           ('selection-transfers','transfer-*/report.json'),
                           ('scanner-checks','scan-'+'?'*32+'.json'),
-                          ('rehearsals','run-*/accounting.json')]:
+                          ('rehearsals','run-*/accounting.json'),
+                          ('selected-runs','run-*/accounting.json')]:
         folder = root / name
         if folder.is_symlink():
             continue
@@ -410,6 +454,9 @@ def validated_result(path, workspace):
     if path.name == 'accounting.json' and path.parent.parent.name == 'rehearsals':
         from rehearsal_run import validated_result as validate_rehearsal
         return validate_rehearsal(path, root)
+    if path.name == 'accounting.json' and path.parent.parent.name == 'selected-runs':
+        from selected_run import validated_result as validate_selected
+        return validate_selected(path, root)
     value = read_json(path)
     if value.get('mode')=='selection_transfer_control':
         from vm_selection_transfer import validated_result as validate_transfer_result
@@ -424,11 +471,12 @@ def validated_result(path, workspace):
         from guest_scanners import validate_report
         identity=read_json(path.with_name(path.stem+'.identity.json'))
         return validate_report(value,identity['code_sha256'],identity['yara_sha256'])
-    if value.get('mode') not in {'inert_text_control', 'catalog_hash_check', 'selection_plan'} or value.get('experiment_results') is not False:
+    if value.get('mode') not in {'inert_text_control', 'catalog_hash_check', 'selection_plan', 'run_selection_plan'} or value.get('experiment_results') is not False:
         raise ValueError('Neatpažintas rezultato formatas.')
     if not isinstance(value.get('files'), list) or not value.get('created_at_utc') or not value.get('run_id'):
         raise ValueError('Trūksta rezultato laukų.')
-    prefix = {'inert_text_control': 'control', 'catalog_hash_check': 'catalog', 'selection_plan': 'plan'}[value['mode']]
+    prefix = {'inert_text_control': 'control', 'catalog_hash_check': 'catalog', 'selection_plan': 'plan',
+              'run_selection_plan': 'plan'}[value['mode']]
     if not isinstance(value['run_id'], str) or not re.fullmatch(prefix + '-[0-9a-f]{32}', value['run_id']):
         raise ValueError('Netinkamas rezultato identifikatorius.')
     if (path.parent.name if prefix == 'control' else path.stem) != value['run_id']:
@@ -453,6 +501,12 @@ def result_summary(path, workspace):
         same=sum(1 for v in value['comparison'].values() if v)
         state=str(same)+' iš '+str(len(value['comparison']))+' sutampa'+(' · turinys pašalintas' if value['retention'] else '')
         title='Bendras bandymas (repeticija)'
+    elif mode=='selected_run':
+        same=sum(1 for v in value['comparison'].values() if v)
+        model=value['model']
+        who=('tikras modelis '+model['access']['model']) if model['source']=='api' else 'parengti atsakymai'
+        state='Rinkinys '+str(value['freeze']['status'])+' · '+who+' · '+str(same)+' iš '+str(len(value['comparison']))+' lab. lūkesčių sutampa'
+        title='Bandymas su pasirinktais failais (originalai – nekenkėjiškos bandomosios programos)'
     elif mode=='selection_transfer_control':
         state=('Maišos sutampa' if value['all_verified'] else 'Perdavimo neatitikimas')+(' · VM atkurta' if path.with_name('restoration.json').is_file() else ' · atkūrimas laukia')
         title='Pasirinkto poaibio perdavimas į VM'
@@ -474,6 +528,8 @@ def result_summary(path, workspace):
     elif mode == 'catalog_hash_check':
         state = 'Maišos sutampa' if value.get('all_verified') else 'Rastas neatitikimas'
         title = 'Katalogo failų patikra'
+    elif mode == 'run_selection_plan':
+        state, title = 'Bandymo planas (dar nevykdytas)', value.get('title', 'Bandymo planas')
     else:
         state, title = 'Tik planas', value.get('title', 'Pasirinkimo planas')
     return {'path': path, 'id': value['run_id'], 'date': value['created_at_utc'],
@@ -485,6 +541,8 @@ def export_contents(path, workspace):
     value = validated_result(path, workspace)
     if value['mode'] == 'rehearsal_run':
         return value, rehearsal_export(path, value)
+    if value['mode'] == 'selected_run':
+        return value, selected_run_export(path, value)
     table = io.StringIO(newline='')
     writer = csv.writer(table)
     writer.writerow(['id', 'bytes', 'sha256', 'verified', 'literal_marker_found', 'av_status', 'yara_status'])
@@ -562,6 +620,34 @@ def rehearsal_export(path, value):
     return files
 
 
+def selected_run_export(path, value):
+    """A trial run's export: the checked summary, its file table and cost tables; no file content or model text."""
+    table = io.StringIO(newline='')
+    writer = csv.writer(table)
+    writer.writerow(['id', 'kind', 'role', 'split', 'holdout', 'functionality', 'av_status', 'yara_status'])
+    for row in value['files']:
+        role = 'nekenkėjiška bandomoji programa kenkėjiško originalo vaidmenyje' if row['kind'] != 'benign' \
+            else 'nekenkėjiškas failas'
+        writer.writerow([row['id'], row['kind'], role, row['split'], row['holdout'], row['functionality'],
+                         row['av_status'], row['yara_status']])
+    files = {'report.json': json.dumps(value, indent=2, ensure_ascii=False).encode(),
+             'files.csv': table.getvalue().encode('utf-8-sig')}
+    tables = Path(path).parent / 'tables'
+    for item in sorted(tables.glob('*')) if tables.is_dir() else []:
+        if item.is_file() and not item.is_symlink() and item.suffix in {'.csv', '.tex'}:
+            files['tables/' + item.name] = item.read_bytes()
+    model = value['model']
+    who = ('tikras modelis ' + model['access']['model'] + ' (kodo variantai ir YARA taisyklės)'
+           if model['source'] == 'api' else 'iš anksto parengti atsakymai (modelis nekviestas)')
+    files['SKAITYK.txt'] = (
+        'Project Aegis\nBandymas su tyrėjo pasirinktais katalogo failais. Atsakė: ' + who + '.\n'
+        'Originalai yra mūsų parašytos nekenkėjiškos C programos, kurios tik atlieka kenkėjiško originalo vaidmenį; '
+        'tai ne kenkėjiška programinė įranga.\nTodėl skaičiai rodo, kad eiga veikia, bet nieko nesako apie '
+        'aptikimo kokybę. Tai ne eksperimento rezultatai.\n'
+        'Eksporte nėra failų turinio ir modelio atsakymų tekstų.\n').encode('utf-8')
+    return files
+
+
 _HOME = b'Users'  # kept apart so this file holds no literal home-folder path
 SENSITIVE_PATTERNS = [(re.compile(rb'/' + _HOME + rb'/[^/\s"]+'), 'PERSONAL_PATH'),
                       # A Windows home folder, also JSON-escaped (two backslashes); every account name counts.
@@ -598,7 +684,7 @@ def public_safety(files, path=None):
     return findings
 
 
-STRICT_EXPORT_MODES = {'rehearsal_run'}
+STRICT_EXPORT_MODES = {'rehearsal_run', 'selected_run'}
 
 
 def export_preview(path, workspace):
@@ -609,6 +695,26 @@ def export_preview(path, workspace):
                                               'sha256': hashlib.sha256(content).hexdigest()}
                                              for name, content in files.items()],
             'findings': findings, 'blocked': bool(findings) and value['mode'] in STRICT_EXPORT_MODES}
+
+
+def default_export_path(path, workspace):
+    """A new ZIP name in the workspace's exports folder, named after the result; never an existing file.
+
+    The collection stays read-only, so the export goes to the Mac results area by default."""
+    value = validated_result(path, workspace)
+    stem = re.sub(r'[^A-Za-z0-9._-]+', '-', str(value.get('run_id') or Path(path).parent.name)).strip('-.') or 'rezultatas'
+    folder = exports_folder(workspace)
+    for number in range(1, 1000):
+        candidate = folder / ('Aegis-' + stem + ('' if number == 1 else '-' + str(number)) + '.zip')
+        if not candidate.exists():
+            return candidate
+    raise ValueError('Eksportų aplanke per daug šio rezultato archyvų.')
+
+
+def exports_folder(workspace):
+    folder = external_path(workspace) / 'exports'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    return folder
 
 
 def export_result(path, workspace, destination, protected_roots=()):

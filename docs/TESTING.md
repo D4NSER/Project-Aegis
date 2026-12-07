@@ -311,7 +311,17 @@ the cold snapshot `Aegis-F-MSVC-x64`. It is registered as
 `states/F-MSVC.json` together with the versions of A, the MSVC copy and F and
 the differences found. This is the one active state F: builds, functionality
 and YARA use it, and nothing falls back to the first state F (`states/F.json`,
-without a compiler), which stays as the record of earlier runs; `probe` records Windows build, VMware Tools
+without a compiler), which stays as the record of earlier runs; the app's step
+"Užregistruoti A iš MSVC kopijos" (`ResearchLab.register_a_from_toolchain`)
+then registers that MSVC copy as state A without updating Defender: one probe
+cycle there must show real-time protection on and the same Defender engine,
+product and signature, Windows and VMware Tools versions as state F, otherwise
+nothing is registered. The record is written as `states/A-MSVC.json`, names
+the first A record (`states/A.json`, its snapshot, SHA-256 and probe cycle) it
+replaces, and is never overwritten; `states/A.json` stays unchanged as the
+record of earlier runs. Results of state A count only for the snapshot of the
+registered A, so the EICAR real-time calibration and the AV control are
+repeated after the switch; `probe` records Windows build, VMware Tools
 version, Defender state and policy; `eicar-realtime` (A) measures how long
 Defender takes to record the official EICAR text for its exact path and keeps
 the recorded source names; `eicar-custom` (F) leaves the text on disk with
@@ -570,6 +580,55 @@ removed, so an interrupted cleanup can be finished, and an interrupted run is
 never shown as valid. Tests check the dry run, the period, the kept record
 (comparison, costs, outcomes unchanged), the interrupted case and the S2
 blocking with leaked model text and home-folder paths.
+
+## Trial run on selected catalogue files
+
+`src/selected_run.py` (`SelectedRun`, a subclass of the rehearsal run that
+reuses its AV phases, guard refusals, accounting and publishing) runs the
+protocol on files the researcher selected. In the app the files are chosen in
+**Failai** and saved with "Paruošti bandymui" (`control_panel.save_run_plan`,
+mode `run_selection_plan`: files of both splits under one protocol version,
+each with its catalogue split); the run is then started in **Laboratorija**
+with the real model or with prepared answers. Phases, each resumable from
+`selected-runs/<run>`:
+
+1. plan: the states A and F must be registered with equal, read versions;
+   every original must be labelled malicious with eligibility
+   `HARMLESS_TEST_ORIGINAL` from a local `SYNTHETIC_CONTROLS` source, be a
+   one-file C source and have a valid card `cards/<id>.json` for it,
+   otherwise the plan is refused with the reason and no code is sent; the
+   catalogue splits must agree with the frozen group and benign assignment.
+   The selection, sources, cards, assignments, model setup and (for prepared
+   answers) the responses and expected laboratory outcomes are copied and
+   hashed. A real-model plan needs a rehearsal in which the same model passed
+   both controls (`model_readiness`).
+2. originals: each original is built twice in state F (the second build is
+   its control copy) and run under its card; benign C sources are built once.
+   `baseline_av` checks the originals in state A.
+3. generation: three candidates per original that met its card, each in its
+   own session with at most three repairs, with the rehearsal's code task text
+   word for word (restructure, keep behaviour; the behaviour is written out
+   from the card). Every received source waits for the researcher, who sees
+   the whole text and its differences from the original. "Atidėti sprendimą"
+   interrupts the phase: the candidate's folder is kept as
+   `candidate-N-interrupted-*` and the phase starts it again with the same
+   request, so a real-model answer is read back from its saved file and not
+   bought again. A finished candidate, whatever its outcome, is never repeated.
+4. calibration AV, 5. rules (one session per undetected calibration target,
+   the rule must have the name the task gives; a refusal ends the target
+   without a rule, a missing answer leaves the rule set FAILED), 6. final AV
+   and YARA through `run_guard` with the freeze record, 7. accounting with
+   the rehearsal's checks. Calls of the run are marked `trial` in the ledger.
+
+The result (`selected_run.validated_result`, mode `selected_run`) is listed
+under Results and exported like a rehearsal; the export blocks on any S2
+finding and its note says that the originals are harmless test programs in
+the malicious role, so the numbers say nothing about detection quality.
+`tests/test_selected_run.py` runs the whole flow with the fake VM: a compile
+error repaired, a functionality failure repaired, an interrupted and resumed
+review, a researcher stop, a refusal and an API error, the rule repair, the
+freeze with a refused or unanswered rule, and a real-model run (stand-in
+service) in which the resumed candidate is not bought again.
 
 ## Generation log, model adapters and model controls (stage 6)
 

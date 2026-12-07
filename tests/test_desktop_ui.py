@@ -241,6 +241,64 @@ class DesktopPageTests(unittest.TestCase):
         """)
         self.assertEqual([True, False, "collection", "collection_load", "own-file"], result)
 
+    def test_selecting_files_enables_every_plan_button(self):
+        result = self.render(self.meta(), """
+            (() => {
+                const buttons = ['check-files', 'save-plan', 'run-plan'].map(action => ({dataset: {action}, disabled: true}));
+                document.querySelectorAll = selector => buttons.filter(b => selector.includes('"' + b.dataset.action + '"'));
+                S.catalog = {objects: [{object_id: 'T1'}]};
+                S.selected = new Set(['T1']);
+                updateSelection();
+                return buttons.map(b => [b.dataset.action, b.disabled]);
+            })()
+        """)
+        self.assertEqual([["check-files", False], ["save-plan", False], ["run-plan", False]], result)
+
+    def test_a_replaced_control_is_listed_but_not_counted(self):
+        steps = [{"id": "register_a", "title": "A", "state": "A", "result": None, "superseded_by": "register_a_toolchain"},
+                 {"id": "register_a_toolchain", "title": "A su MSVC", "state": "A·MSVC", "result": {"ok": True}},
+                 {"id": "build_control", "title": "C/C++", "state": "F", "result": {"ok": True}}]
+        state = self.meta(steps=steps)
+        state["labControls"] = True
+        tally, flow, readiness = self.render(state, "[tally(S.meta.research), labFlow(S.meta.research), readiness(S.meta.research)[1]]")
+        self.assertEqual({"ok": 2, "n": 2}, tally)
+        self.assertIn("kontrolės 2/2", flow)
+        self.assertIn("pakeista", flow)
+        self.assertEqual(["Laboratorinės kontrolės", "2 iš 2 sutampa", True], readiness)
+        steps[0]["superseded_by"] = None
+        self.assertEqual({"ok": 2, "n": 3}, self.render(self.meta(steps=steps), "tally(S.meta.research)"))
+
+    def test_the_current_selected_trial_is_shown_before_the_general_rehearsal(self):
+        selected = {"run_id": "run-sel", "phases": [{"id": "plan", "title": "Planas", "state": "Mac", "done": True},
+                                                    {"id": "originals", "title": "Originalai", "state": "F", "done": False}]}
+        rehearsal = {"run_id": "rehearsal-old", "phases": [{"id": "model_control", "title": "Modelio kontrolės", "state": "F", "done": True}]}
+        flow = self.render(self.meta(selected=selected, rehearsal=rehearsal), "labFlow(S.meta.research)")
+        self.assertLess(flow.index("run-sel"), flow.index("BENDRAS BANDYMAS · rehearsal-old"))
+        self.assertIn("bandymas 1 iš 2 fazių", flow)
+        alone = self.render(self.meta(rehearsal=rehearsal), "labFlow(S.meta.research)")
+        self.assertIn("1 iš 1 fazių", alone)
+        self.assertNotIn("BENDRAS BANDYMAS", alone)
+
+    def test_a_duplicate_names_what_it_matched(self):
+        texts = self.render(self.meta(), """[
+            candidateText({outcome: 'DUPLICATE', reasons: ['FILE_SAME_AS_ACCEPTED_VARIANT']}),
+            candidateText({outcome: 'DUPLICATE', reasons: ['FILE_SAME_AS_ORIGINAL']}),
+            candidateText({outcome: 'DUPLICATE', reasons: []}),
+            candidateText({outcome: 'ACCEPTED', reasons: []})]""")
+        self.assertEqual(["tas pats failas kaip jau priimtas variantas", "tas pats failas kaip originalas", "dublikatas", "priimta"], texts)
+
+    def test_export_writes_to_the_workspace_without_a_save_dialog(self):
+        sent = self.render(self.meta(), """
+            (() => {
+                S.resultKey = 'k'; S.exportPreview = {key: 'k', blocked: false, files: [], findings: []};
+                S.result = {report: {retention: null}};
+                const before = requests.length;
+                action('export-confirm');
+                return requests.slice(before).map(m => [m.native || null, m.op || null, m.args ? Object.keys(m.args).sort() : null]);
+            })()
+        """)
+        self.assertEqual([[None, "export", ["key"]]], sent)
+
     def test_the_transfer_panel_only_shows_login_after_the_main_session_is_closed(self):
         state = self.meta(connected=False, busy=True)
         busy, idle, closed, op = self.render(state, """

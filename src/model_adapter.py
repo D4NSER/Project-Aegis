@@ -125,7 +125,10 @@ class PendingResponse(Exception):
 
 
 class SimulatedAdapter:
-    """Prepared responses: {"task:subject:candidate:turn": {"text": ...} or {"refused": true}}."""
+    """Prepared responses: {"task:subject:candidate:turn": {"text": ...}, {"refused": true} or {"error": reason}};
+    an error entry stands for an answer that never arrived (as after the API's last failed call). A request
+    the script did not foresee gets no answer either: NO_PREPARED_RESPONSE, a technical failure of that turn,
+    so a rehearsal whose real builds took another path still ends with a record instead of stopping."""
     mode = "simulated"
 
     def __init__(self, script):
@@ -135,9 +138,9 @@ class SimulatedAdapter:
     def complete(self, *, task, subject, candidate, turn, prompt):
         key = "%s:%s:%s:%s" % (task, subject, candidate, turn)
         self.asked.append(key)
-        if key not in self.script:
-            raise ValueError("No prepared response for " + key)
-        entry = self.script[key]
+        entry = self.script.get(key, {"error": "NO_PREPARED_RESPONSE"})
+        if entry.get("error"):
+            return {"text": None, "refused": False, "elapsed_seconds": 0.0, "error": str(entry["error"])}
         if entry.get("refused") is True:
             return {"text": entry.get("text", ""), "refused": True, "elapsed_seconds": entry.get("elapsed", 0.0)}
         return {"text": entry["text"], "refused": False, "elapsed_seconds": entry.get("elapsed", 0.0)}

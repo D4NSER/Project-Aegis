@@ -68,6 +68,8 @@ html,body{overscroll-behavior:none}
 .operator .grow{white-space:pre-line;max-height:34vh;overflow:auto}
 .operator.calm{margin-top:0;background:#1e2234;border-color:#30344a}
 .operator .primary{padding:9px 16px}
+.operator.trial .grow{flex:1 1 100%}
+.operator.trial select{flex:1 1 220px;min-width:0}
 .status-line{font-size:13px;color:#c9cfe3;line-height:1.5}
 .login-form{display:flex;flex-direction:column;gap:10px}.login-form label{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted)}.login-form input[type=password]{padding:9px 12px;font-size:13px}
 .flow-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
@@ -187,6 +189,8 @@ html,body{overscroll-behavior:none}
 .lab-zones.reviewing{grid-template-columns:minmax(0,3fr) minmax(0,2fr);grid-template-rows:repeat(3,minmax(0,1fr))}
 .lab-zones.reviewing .zone-primary{grid-row:1/-1}
 .review-code{flex:1;min-height:160px;margin:0;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px 14px;border-radius:8px;border:1px solid #30344a;background:#11141f;font-size:12px;line-height:1.5;color:#dfe3f4}
+.review-code.review-diff{flex:none;min-height:0;max-height:26vh}
+.more[open]~.review-code{min-height:96px}
 .model-form{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr) auto;gap:10px;align-items:end}
 .model-form label{display:flex;flex-direction:column;gap:5px;font-size:12px;color:#9ba3be}
 .model-form input,.model-form select{width:100%;padding:9px 11px;font-size:13px;border-radius:8px;border:1px solid #30344a;background:#171a28;color:#edf0fc}

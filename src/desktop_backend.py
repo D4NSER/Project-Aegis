@@ -93,8 +93,8 @@ class NativeSession(VMControlWindow):
 OPERATIONS={'refresh','demo','collection_load','catalog_check','plan','result','export','export_preview',
     'open_results','open_result','mount','open_vm','settings','local_control','lab_connect',
     'lab_action','lab_close','close','research_connect','research_action','research_close','open_research',
-    'model_key','model_access'}
-RESEARCH_ACTIONS={'step','continue','cancel','rehearsal','rehearsal_api','approve','stop','model_check'}
+    'model_key','model_access','run_plan','open_exports'}
+RESEARCH_ACTIONS={'step','continue','cancel','rehearsal','rehearsal_api','selected','selected_api','approve','stop','model_check'}
 
 
 def invalid_reason(exc):
@@ -163,6 +163,8 @@ class DesktopBackend:
             action=args.get('action')
             if action not in RESEARCH_ACTIONS:raise ValueError('Neatpažintas laboratorijos veiksmas.')
             self.research.submit(action,args.get('step') if action in {'step','rehearsal','rehearsal_api'} else
+                {'phase':args.get('step'),**({'selection':args.get('selection')} if args.get('step')=='plan' else {})}
+                if action in {'selected','selected_api'} else
                 args.get('sha256') if action in {'approve','stop'} else None)
             return self.research.snapshot()
         if op=='model_key':
@@ -192,11 +194,14 @@ class DesktopBackend:
             if op=='collection_load':
                 self.settings['collection_root']=str(self.catalog['root']);service.save_settings(self.workspace.root,self.settings)
             return self.catalogue()
-        if op in {'catalog_check','plan'}:
+        if op in {'catalog_check','plan','run_plan'}:
             if not self.catalog:raise ValueError('Pirmiausia pasirink kolekciją.')
             selected=args.get('selected')
             if not isinstance(selected,list) or not selected or any(not isinstance(v,str) for v in selected):raise ValueError('Pažymėk bent vieną failą.')
             if op=='catalog_check':_,report=service.save_catalog_check(self.workspace.root,self.catalog,selected)
+            elif op=='run_plan':
+                _,report=service.save_run_plan(self.workspace.root,self.catalog,selected,str(args.get('title','Bandymas'))[:100])
+                return {'report':report,'results':self.results(),'research':self.research_view()}
             else:
                 _,report=service.save_selection_plan(self.workspace.root,self.catalog,selected,str(args.get('title','Pasirinkimas'))[:100])
             return {'report':report,'results':self.results()}
@@ -208,7 +213,10 @@ class DesktopBackend:
         if op=='export':
             protected=[self.catalog['root']] if self.catalog else []
             if self.settings.get('collection_root'):protected.append(self.settings['collection_root'])
-            return {'path':str(service.export_result(self.result_path(args.get('key')),self.workspace.root,args.get('path',''),protected))}
+            path=self.result_path(args.get('key'))
+            target=args.get('path') or service.default_export_path(path,self.workspace.root)
+            return {'path':str(service.export_result(path,self.workspace.root,target,protected))}
+        if op=='open_exports':service.open_path(service.exports_folder(self.workspace.root));return {}
         if op=='open_results':service.open_path(self.workspace.root);return {}
         if op=='open_result':
             path=self.result_path(args.get('key'));service.validated_result(path,self.workspace.root);service.open_path(path);return {}
