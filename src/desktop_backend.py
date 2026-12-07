@@ -93,7 +93,7 @@ class NativeSession(VMControlWindow):
 OPERATIONS={'refresh','demo','collection_load','catalog_check','plan','result','export','export_preview',
     'open_results','open_result','mount','open_vm','settings','local_control','lab_connect',
     'lab_action','lab_close','close','research_connect','research_action','research_close','open_research',
-    'model_key','model_access','run_plan'}
+    'model_key','model_access','run_plan','open_exports'}
 RESEARCH_ACTIONS={'step','continue','cancel','rehearsal','rehearsal_api','selected','selected_api','approve','stop','model_check'}
 
 
@@ -213,7 +213,10 @@ class DesktopBackend:
         if op=='export':
             protected=[self.catalog['root']] if self.catalog else []
             if self.settings.get('collection_root'):protected.append(self.settings['collection_root'])
-            return {'path':str(service.export_result(self.result_path(args.get('key')),self.workspace.root,args.get('path',''),protected))}
+            path=self.result_path(args.get('key'))
+            target=args.get('path') or service.default_export_path(path,self.workspace.root)
+            return {'path':str(service.export_result(path,self.workspace.root,target,protected))}
+        if op=='open_exports':service.open_path(service.exports_folder(self.workspace.root));return {}
         if op=='open_results':service.open_path(self.workspace.root);return {}
         if op=='open_result':
             path=self.result_path(args.get('key'));service.validated_result(path,self.workspace.root);service.open_path(path);return {}

@@ -348,6 +348,21 @@ def restore_status(folder):
     return "NOT_REVERTED"
 
 
+# A later control that does the same work in its place: A registered again from the MSVC copy
+# replaces the registration from the copy without the compiler, which then no longer applies.
+SUPERSEDED_BY = {"register_a": "register_a_toolchain"}
+
+
+def step_rows(results, allowed=()):
+    """Each control with its latest result; a control replaced by a passed later one is marked, not counted."""
+    rows = []
+    for step in STEPS:
+        later = SUPERSEDED_BY.get(step["id"])
+        replaced = later if later and (results.get(later) or {}).get("ok") else None
+        rows.append({**step, "allowed": step["id"] in allowed, "result": results.get(step["id"]), "superseded_by": replaced})
+    return rows
+
+
 def step_results(workspace):
     """The latest recorded attempt of each step, judged against its expected outcome."""
     from vm_research_lab import F_BASE, load_state
@@ -984,8 +999,7 @@ class ResearchSession:
                 "copy": getattr(self.lab, "copy", None) if self.busy else None,
                 "states": {k: ({"snapshot": v["snapshot"], "registered_at_utc": v["registered_at_utc"]} if v else None)
                            for k, v in states.items()},
-                "steps": [{**step, "allowed": step["id"] in allowed, "result": results.get(step["id"])}
-                          for step in STEPS],
+                "steps": step_rows(results, allowed),
                 "rehearsal": _rehearsal_or_error(self.workspace, ready=not self.busy and (
                     bool(self.lab) and self.lab_ready()), states=all(states.values())),
                 "selected": _selected_or_error(self.workspace, ready=not self.busy and (
@@ -1011,7 +1025,7 @@ def overview(workspace):
             "waiting": None, "review": None, "model": claude_api.overview(workspace), "history": "", "stage": None, "running_uac": False, "copy": None,
             "states": {k: ({"snapshot": v["snapshot"], "registered_at_utc": v["registered_at_utc"]} if v else None)
                        for k, v in states.items()},
-            "steps": [{**step, "allowed": False, "result": results.get(step["id"])} for step in STEPS],
+            "steps": step_rows(results),
             "rehearsal": _rehearsal_or_error(workspace, ready=False, connected=False),
             "selected": _selected_or_error(workspace, ready=False, connected=False)}
 

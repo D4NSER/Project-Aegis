@@ -697,6 +697,26 @@ def export_preview(path, workspace):
             'findings': findings, 'blocked': bool(findings) and value['mode'] in STRICT_EXPORT_MODES}
 
 
+def default_export_path(path, workspace):
+    """A new ZIP name in the workspace's exports folder, named after the result; never an existing file.
+
+    The collection stays read-only, so the export goes to the Mac results area by default."""
+    value = validated_result(path, workspace)
+    stem = re.sub(r'[^A-Za-z0-9._-]+', '-', str(value.get('run_id') or Path(path).parent.name)).strip('-.') or 'rezultatas'
+    folder = exports_folder(workspace)
+    for number in range(1, 1000):
+        candidate = folder / ('Aegis-' + stem + ('' if number == 1 else '-' + str(number)) + '.zip')
+        if not candidate.exists():
+            return candidate
+    raise ValueError('Eksportų aplanke per daug šio rezultato archyvų.')
+
+
+def exports_folder(workspace):
+    folder = external_path(workspace) / 'exports'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    return folder
+
+
 def export_result(path, workspace, destination, protected_roots=()):
     destination = external_path(destination)
     for source in protected_roots:

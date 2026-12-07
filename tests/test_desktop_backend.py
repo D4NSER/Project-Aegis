@@ -34,6 +34,22 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.bridge.dispatch('result',{'key':'../../lab.json'})
         with self.assertRaises(ValueError):self.bridge.dispatch('open_result',{'key':str(self.status)})
 
+    def test_an_export_without_a_chosen_path_goes_to_the_workspace_exports_folder(self):
+        self.bridge.dispatch('demo',{})
+        result=self.bridge.dispatch('plan',{'selected':['marker'],'title':'Export fixture'})
+        key=next(r['key'] for r in result['results'] if r['id']==result['report']['run_id'])
+        first=Path(self.bridge.dispatch('export',{'key':key})['path'])
+        second=Path(self.bridge.dispatch('export',{'key':key})['path'])
+        folder=(self.base/'panel'/'exports').resolve()
+        self.assertEqual((first.parent.resolve(),second.parent.resolve()),(folder,folder))
+        self.assertEqual(first.name,'Aegis-'+result['report']['run_id']+'.zip')
+        self.assertEqual(second.name,'Aegis-'+result['report']['run_id']+'-2.zip')
+        with zipfile.ZipFile(first) as archive:self.assertIn('report.json',archive.namelist())
+        with patch('control_panel.open_path') as opened:
+            self.bridge.dispatch('open_exports',{})
+        opened.assert_called_once()
+        self.assertEqual(Path(opened.call_args[0][0]).resolve(),folder)
+
     def test_an_invalid_record_names_its_reason(self):
         from desktop_backend import invalid_reason
         self.assertEqual(invalid_reason(KeyError('plan')),'Trūksta lauko: plan')

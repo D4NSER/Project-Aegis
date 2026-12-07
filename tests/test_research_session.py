@@ -364,6 +364,14 @@ class OutcomeTests(unittest.TestCase):
                 self.assertEqual(standalone.name, results[step]["cycle"])
 
 
+    def test_registration_from_the_msvc_copy_replaces_the_plain_registration(self):
+        rows = {row["id"]: row for row in research_session.step_rows({"register_a_toolchain": {"ok": True}})}
+        self.assertEqual("register_a_toolchain", rows["register_a"]["superseded_by"])
+        self.assertIsNone(rows["register_a_toolchain"]["superseded_by"])
+        rows = {row["id"]: row for row in research_session.step_rows({"register_a_toolchain": {"ok": False}})}
+        self.assertIsNone(rows["register_a"]["superseded_by"])
+        self.assertEqual([s["id"] for s in research_session.STEPS], [r["id"] for r in research_session.step_rows({})])
+
     def test_results_of_an_earlier_state_f_are_not_shown_as_current(self):
         panel = Path(self.temp.name) / "panel"
         root = panel / "research-lab"
