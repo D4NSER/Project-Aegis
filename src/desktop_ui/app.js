@@ -722,7 +722,7 @@ function updateSelection(){
   if($('#selection-count'))$('#selection-count').textContent='Pasirinkta '+S.selected.size;
   const visible=visibleFiles(),all=$('#all-files');
   if(all){all.checked=visible.length>0&&visible.every(row=>S.selected.has(row.object_id));all.indeterminate=visible.some(row=>S.selected.has(row.object_id))&&!all.checked;}
-  document.querySelectorAll('[data-action="check-files"],[data-action="save-plan"]').forEach(button=>button.disabled=S.busy||S.selected.size===0);
+  document.querySelectorAll('[data-action="check-files"],[data-action="save-plan"],[data-action="run-plan"]').forEach(button=>button.disabled=S.busy||S.selected.size===0);
 }
 document.addEventListener('change',event=>{
   const target=event.target;

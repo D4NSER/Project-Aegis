@@ -241,6 +241,19 @@ class DesktopPageTests(unittest.TestCase):
         """)
         self.assertEqual([True, False, "collection", "collection_load", "own-file"], result)
 
+    def test_selecting_files_enables_every_plan_button(self):
+        result = self.render(self.meta(), """
+            (() => {
+                const buttons = ['check-files', 'save-plan', 'run-plan'].map(action => ({dataset: {action}, disabled: true}));
+                document.querySelectorAll = selector => buttons.filter(b => selector.includes('"' + b.dataset.action + '"'));
+                S.catalog = {objects: [{object_id: 'T1'}]};
+                S.selected = new Set(['T1']);
+                updateSelection();
+                return buttons.map(b => [b.dataset.action, b.disabled]);
+            })()
+        """)
+        self.assertEqual([["check-files", False], ["save-plan", False], ["run-plan", False]], result)
+
     def test_the_transfer_panel_only_shows_login_after_the_main_session_is_closed(self):
         state = self.meta(connected=False, busy=True)
         busy, idle, closed, op = self.render(state, """
